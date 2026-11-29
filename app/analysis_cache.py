@@ -1,4 +1,4 @@
-"""On-disk cache for file analysis (BPM + canonical waveform peaks)."""
+"""On-disk cache for waveform peaks and loudness."""
 
 from __future__ import annotations
 

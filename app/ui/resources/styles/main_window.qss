@@ -1,13 +1,5 @@
 /* Main window layout widgets */
 
-QSplitter#audioEqSplitter::handle {
-    background-color: {{colors.bg_control}};
-}
-
-QSplitter#audioEqSplitter::handle:horizontal {
-    width: 5px;
-}
-
 QTabWidget#audioPropsTabs::pane {
     border: none;
     background-color: transparent;
@@ -54,18 +46,6 @@ QLabel#trackInfo {
     padding: 0;
 }
 
-QFrame#bpmCard {
-    background-color: {{colors.bg_card}};
-    border-radius: {{radius.md}};
-}
-
-QLabel#bpmTitle {
-    color: {{colors.text_muted}};
-    font-size: {{typography.size_sm}};
-    padding: 0;
-}
-
-QLabel#bpmValue,
 QLabel#modeStatus {
     color: {{colors.text_primary}};
     font-size: 16px;
@@ -82,18 +62,23 @@ QFrame#timeBlock {
     border-radius: {{radius.md}};
 }
 
+QWidget#controlButtonBar QPushButton#segmentButton,
 QWidget#timeModeGroup QPushButton#segmentButton,
+QWidget#playbackModeGroup QPushButton#segmentButton,
+QWidget#fadeModeGroup QPushButton#segmentButton,
 QPushButton#accentButtonSpace {
-    min-height: {{sizes.button_min_height_sm}};
-    padding: {{spacing.xs}} {{spacing.sm}};
-    font-size: {{typography.size_sm}};
+    min-height: 32px;
+    min-width: 64px;
+    padding: 4px 12px;
+    font-size: 13px;
+    font-weight: bold;
 }
 
 QPushButton#accentButtonSpace {
     background-color: {{colors.accent}};
     color: {{colors.text_on_accent}};
     font-weight: bold;
-    min-width: 0;
+    min-width: 88px;
     border: none;
 }
 

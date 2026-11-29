@@ -40,7 +40,7 @@ VIDEO_TRANSITION_PRESET_SHORTCUTS: tuple[tuple[str, int], ...] = (
     ("Ctrl+Alt+4", 800),
     ("Ctrl+Alt+5", 2000),
 )
-# Skip BPM / loudness analysis for tracks longer than this.
+# Skip loudness analysis for tracks longer than this.
 ANALYSIS_MAX_DURATION_MS = 10 * 60 * 1000
 
 try:

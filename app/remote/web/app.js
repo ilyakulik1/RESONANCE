@@ -63,13 +63,6 @@
     return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
 
-  function formatBpm(bpm) {
-    if (bpm == null) return "";
-    const n = Number(bpm);
-    if (!Number.isFinite(n) || n <= 0) return "";
-    return String(Math.round(n));
-  }
-
   async function command(action, params = {}) {
     const res = await fetch("/api/command", {
       method: "POST",
@@ -248,8 +241,6 @@
         meta.appendChild(chip);
       });
       const bits = [formatTime(track.duration_ms)];
-      const bpm = formatBpm(track.bpm);
-      if (bpm) bits.push(`${bpm} BPM`);
       const time = document.createElement("span");
       time.textContent = bits.join(" · ");
       meta.appendChild(time);

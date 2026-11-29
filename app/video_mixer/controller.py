@@ -5,7 +5,14 @@ from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QObject, QTimer, Qt, QElapsedTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
-from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton, QSizePolicy, QSplitter
+from PyQt6.QtWidgets import (
+    QApplication,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QTabWidget,
+)
 
 from app.project import import_track_into_project, is_under_project
 from app.video_mixer.layer_audio import LayerAudioStore
@@ -42,6 +49,7 @@ class VideoMixerController(QObject):
         self.mapping_window = MappingWindow(self.model, self.media_store)
         self._views_dirty = True
         self.main_splitter: QSplitter | None = None
+        self.side_tabs: QTabWidget | None = None
         self._left_column: QWidget | None = None
         self._transitioning = False
         self._visual_fading = False
@@ -211,8 +219,9 @@ class VideoMixerController(QObject):
         if self.main_splitter is not None and not self.model.panel_collapsed:
             self.model.splitter_main = self.main_splitter.sizes()
         self.panel._persist_splitters()
-        if self.panel.width() > 0:
-            self.model.panel_width = max(280, self.panel.width())
+        side = self._side_widget()
+        if side.width() > 0:
+            self.model.panel_width = max(280, side.width())
         return self.model.to_dict()
 
     def _save_to_project(self) -> None:
@@ -232,7 +241,16 @@ class VideoMixerController(QObject):
         self.main_splitter.setObjectName("mixerMainSplitter")
         self.main_splitter.setChildrenCollapsible(False)
         self.main_splitter.addWidget(left_column)
-        self.main_splitter.addWidget(self.panel)
+        self.side_tabs = QTabWidget()
+        self.side_tabs.setObjectName("mixerSideTabs")
+        self.side_tabs.setDocumentMode(True)
+        self.side_tabs.setMinimumWidth(280)
+        self.side_tabs.addTab(self.panel, "videomixer")
+        script = self.window.ensure_script_panel()
+        script.set_collapse_visible(True)
+        script.collapseRequested.connect(self.collapse_panel)
+        self.side_tabs.addTab(script, "PDF")
+        self.main_splitter.addWidget(self.side_tabs)
         self.main_splitter.setStretchFactor(0, 7)
         self.main_splitter.setStretchFactor(1, 3)
         self.panel.setMinimumWidth(280)
@@ -642,20 +660,24 @@ class VideoMixerController(QObject):
         left = max(200, total - mixer_w)
         self.main_splitter.setSizes([left, mixer_w])
 
+    def _side_widget(self):
+        return self.side_tabs if self.side_tabs is not None else self.panel
+
     def _apply_collapsed_state(self, collapsed: bool) -> None:
+        side = self._side_widget()
         if self.main_splitter is None:
-            self.panel.setVisible(not collapsed)
+            side.setVisible(not collapsed)
             self.expand_btn.setVisible(collapsed)
             return
         if collapsed:
             # Capture width before hide — after hide splitter often reports 0.
-            if self.panel.isVisible() and self.panel.width() > 0:
-                self.model.panel_width = max(280, self.panel.width())
+            if side.isVisible() and side.width() > 0:
+                self.model.panel_width = max(280, side.width())
             sizes = self.main_splitter.sizes()
             if len(sizes) >= 2 and sizes[1] > 0:
                 self.model.splitter_main = sizes
                 self.model.panel_width = max(280, sizes[1])
-        self.panel.setVisible(not collapsed)
+        side.setVisible(not collapsed)
         self.expand_btn.setVisible(collapsed)
         if collapsed:
             output_on = self.output_window.isVisible()
@@ -828,7 +850,8 @@ class VideoMixerController(QObject):
         if self.main_splitter is not None:
             self.model.splitter_main = self.main_splitter.sizes()
         self.panel._persist_splitters()
-        self.model.panel_width = max(280, self.panel.width()) if self.panel.width() > 0 else self.model.panel_width
+        side = self._side_widget()
+        self.model.panel_width = max(280, side.width()) if side.width() > 0 else self.model.panel_width
         try:
             self.panel.release_gl()
         except Exception:

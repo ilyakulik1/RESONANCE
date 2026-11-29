@@ -183,7 +183,6 @@ class PreviewPropertiesPanel(QFrame):
             ("sample_rate", "SR"),
             ("bitrate", "BR"),
             ("channels", "CH"),
-            ("bpm", "BPM"),
             ("lufs", "LUFS"),
         )
         for key, title in chips:
@@ -206,28 +205,14 @@ class PreviewPropertiesPanel(QFrame):
         self,
         path: str | None,
         *,
-        bpm: float | None = None,
         lufs: float | None = None,
     ) -> None:
         self._file_path = path
         info = read_audio_file_info(path)
-        if bpm is not None and bpm > 0:
-            info["bpm"] = (
-                f"{bpm:.1f}".rstrip("0").rstrip(".")
-                if isinstance(bpm, float)
-                else str(bpm)
-            )
         if lufs is not None:
             info["lufs"] = f"{float(lufs):.1f}"
         for key, label in self._meta_labels.items():
             label.setText(info.get(key, "—"))
-
-    def set_bpm(self, bpm: float | None) -> None:
-        if bpm is None or bpm <= 0:
-            self._meta_labels["bpm"].setText("—")
-        else:
-            text = f"{bpm:.1f}".rstrip("0").rstrip(".")
-            self._meta_labels["bpm"].setText(text)
 
     def set_loudness(self, lufs: float | None) -> None:
         if lufs is None:

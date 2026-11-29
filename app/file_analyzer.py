@@ -1,4 +1,4 @@
-"""Background file analysis: BPM + waveform + loudness, with disk cache."""
+"""Background file analysis: waveform peaks and loudness, with a disk cache."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from app.analysis_cache import (
     save_analysis,
 )
 from app.audio_utils import generate_waveform_data
-from app.bpm_detector import detect_bpm
 from app.loudness import measure_file_lufs
 
 
@@ -40,42 +39,25 @@ class _AnalyzeWorker(QThread):
         if self.isInterruptionRequested():
             return
         path = self._file_path
-        bpm: float | None = None
         peaks: list[float] | None = None
         lufs: float | None = None
 
         from app.time_utils import allows_bpm_loudness_analysis
 
-        allow_bpm_lufs = allows_bpm_loudness_analysis(path)
+        allow_loudness = allows_bpm_loudness_analysis(path)
 
         if not self._force:
             cached = load_analysis(path)
             if cached is not None and cached.peaks:
-                bpm = cached.bpm
                 peaks = list(cached.peaks)
                 lufs = cached.lufs
-                dirty = False
-                if allow_bpm_lufs and bpm is None:
-                    bpm = detect_bpm(path)
-                    if isinstance(bpm, (int, float)):
-                        bpm = float(bpm)
-                        dirty = True
-                if allow_bpm_lufs and lufs is None and not self.isInterruptionRequested():
+                if allow_loudness and lufs is None and not self.isInterruptionRequested():
                     lufs = measure_file_lufs(path)
                     if lufs is not None:
-                        dirty = True
-                if dirty:
-                    save_analysis(path, bpm=bpm, peaks=peaks, lufs=lufs)
+                        save_analysis(path, bpm=cached.bpm, peaks=peaks, lufs=lufs)
                 if not self.isInterruptionRequested():
-                    self.finished.emit(path, bpm, peaks, lufs, False)
+                    self.finished.emit(path, None, peaks, lufs, False)
                 return
-
-        if self.isInterruptionRequested():
-            return
-        if allow_bpm_lufs:
-            bpm_raw = detect_bpm(path)
-            if isinstance(bpm_raw, (int, float)):
-                bpm = float(bpm_raw)
 
         if self.isInterruptionRequested():
             return
@@ -88,18 +70,25 @@ class _AnalyzeWorker(QThread):
 
         if self.isInterruptionRequested():
             return
-        if allow_bpm_lufs:
+        if allow_loudness:
             lufs = measure_file_lufs(path)
 
         if peaks:
-            save_analysis(path, bpm=bpm, peaks=peaks, num_bars=len(peaks), lufs=lufs)
+            cached = load_analysis(path)
+            save_analysis(
+                path,
+                bpm=None if cached is None else cached.bpm,
+                peaks=peaks,
+                num_bars=len(peaks),
+                lufs=lufs,
+            )
 
         if not self.isInterruptionRequested():
-            self.finished.emit(path, bpm, peaks or [], lufs, True)
+            self.finished.emit(path, None, peaks or [], lufs, True)
 
 
 class FileAnalyzer(QObject):
-    """Queue analysis jobs that produce BPM + waveform peaks + loudness."""
+    """Queue analysis jobs that produce waveform peaks and loudness."""
 
     item_analyzed = pyqtSignal(
         object, str, object, object, object, bool
@@ -123,7 +112,7 @@ class FileAnalyzer(QObject):
         return self._busy
 
     def analyze_playlist(self, playlist, *, only_missing: bool = True) -> int:
-        from app.playlist_io import get_item_bpm, get_item_duration
+        from app.playlist_io import get_item_duration
         from app.time_utils import allows_bpm_loudness_analysis
 
         jobs: list[_AnalyzeJob] = []
@@ -138,10 +127,9 @@ class FileAnalyzer(QObject):
                 long_track = not allows_bpm_loudness_analysis(
                     file_path, get_item_duration(item)
                 )
-                has_bpm = get_item_bpm(item) is not None or long_track
                 has_wave = has_waveform_cache(file_path)
                 has_lufs = has_loudness_cache(file_path) or long_track
-                if has_bpm and has_wave and has_lufs:
+                if has_wave and has_lufs:
                     continue
             jobs.append(_AnalyzeJob(os.path.abspath(file_path), item=item, force=False))
 

@@ -15,7 +15,7 @@ TARGET_LUFS_MAX = -6.0
 GAIN_DB_MIN = -36.0
 GAIN_DB_MAX = 36.0
 
-# Analysis decode settings (reuse BPM sample rate; longer window for loudness).
+# Analysis decode settings. Loudness uses a longer window than the waveform.
 LOUDNESS_SAMPLE_RATE = 22050
 LOUDNESS_MAX_SECONDS = 180.0
 

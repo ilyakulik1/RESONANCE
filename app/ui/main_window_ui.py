@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSplitter,
-    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -30,6 +29,7 @@ from app.ui.widgets.segment_button import SegmentButtonGroup
 from app.ui.widgets.square_checkbox import SquareCheckBox
 from app.ui.widgets.value_stepper import ValueStepper
 from app.ui.widgets.float_value_stepper import FloatValueStepper
+from app.widgets.audio_fx_window import FloatPanelWindow
 from app.widgets.audio_waveform import AudioWaveform
 from app.widgets.audio_mixer_panel import AudioMixerPanel
 from app.widgets.playlist_widget import PlaylistWidget
@@ -120,12 +120,12 @@ class MainWindowUi:
 
         window.timeline_section = self._build_timeline(window)
 
-        # Left stack: Control → ON AIR → PREVIEW. Drag the splitter to size EQUALIZER.
+        # Control → ON AIR → PREVIEW. Equalizer and mixer open in their own window.
         left_stack = QWidget()
         left_stack.setObjectName("audioLeftStack")
         left_stack.setMinimumWidth(96)
         left_stack.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         left_stack_layout = QVBoxLayout(left_stack)
         left_stack_layout.setContentsMargins(0, 0, 0, 0)
@@ -147,30 +147,14 @@ class MainWindowUi:
         window.audio_mixer_panel.setMinimumHeight(230)
         window.audio_mixer_panel.setMaximumHeight(16777215)
 
-        props_tabs = QTabWidget()
-        props_tabs.setObjectName("audioPropsTabs")
-        props_tabs.setDocumentMode(True)
-        props_tabs.setTabPosition(QTabWidget.TabPosition.North)
-        props_tabs.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        window.eq_window = FloatPanelWindow(
+            window.file_properties_panel, "Equalizer", window
         )
-        props_tabs.addTab(window.file_properties_panel, "EQUALIZER")
-        props_tabs.addTab(window.audio_mixer_panel, "MIXER")
-        window.audio_props_tabs = props_tabs
+        window.mixer_window = FloatPanelWindow(
+            window.audio_mixer_panel, "Mixer", window
+        )
 
-        eq_splitter = QSplitter(Qt.Orientation.Horizontal)
-        eq_splitter.setObjectName("audioEqSplitter")
-        eq_splitter.setChildrenCollapsible(False)
-        eq_splitter.addWidget(left_stack)
-        eq_splitter.addWidget(props_tabs)
-        eq_splitter.setStretchFactor(0, 1)
-        eq_splitter.setStretchFactor(1, 3)
-        eq_splitter.setSizes([360, 720])
-        window.eq_row_splitter = eq_splitter
-        window.audio_top_row = eq_splitter
-        window.audio_left_stack = left_stack
-
-        audio_layout.addWidget(eq_splitter)
+        audio_layout.addWidget(left_stack, 0)
         audio_layout.addWidget(window.playlist_section, 1)
 
         project_root = getattr(window, "_pending_project_root", None)
@@ -262,7 +246,7 @@ class MainWindowUi:
         return col
 
     def _build_control_panel(self, window: AudioPlayer) -> QWidget:
-        """Одна строка: BPM слева, ON AIR и время справа."""
+        """Playback, EQ, mixer, and time. The row wraps instead of overlapping."""
         section = QFrame()
         section.setObjectName("controlPanelSection")
         layout = QVBoxLayout(section)
@@ -277,8 +261,8 @@ class MainWindowUi:
         window.btn_pause = None
         window.btn_stop = None
 
-        # Playback / fade / playlists stay alive for MIDI, remote, and config,
-        # but they are edited from the pie menu rather than this bar.
+        # Fade length, resonance, and playlist count stay available for MIDI,
+        # remote, and config. They are edited from the pie menu.
         hidden = QWidget(section)
         hidden.setObjectName("hiddenControlHost")
         hidden.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -288,10 +272,22 @@ class MainWindowUi:
 
         window.playback_mode_group = SegmentButtonGroup(
             [("loop", "LOOP"), ("next", "NEXT"), ("stop", "STOP")],
-            hidden,
+            section,
         )
+        window.playback_mode_group.setObjectName("playbackModeGroup")
         window.playback_mode_group.set_value("next")
+        window.playback_mode_group.setToolTip(
+            "What happens when the on-air track ends"
+        )
         window.playback_mode_group.valueChanged.connect(window.on_playback_mode_changed)
+        for mode, tip in (
+            ("loop", "Repeat the current track"),
+            ("next", "Play the next track when this one ends"),
+            ("stop", "Stop when the track ends"),
+        ):
+            mode_btn = window.playback_mode_group.button_for(mode)
+            if mode_btn is not None:
+                mode_btn.setToolTip(tip)
         window.radio_next = None
         window.radio_stop = None
         window.radio_loop = None
@@ -302,15 +298,20 @@ class MainWindowUi:
                 ("crossfade", "XFADE"),
                 ("high_cut", "HCUT"),
             ],
-            hidden,
+            section,
         )
+        window.fade_mode_group.setObjectName("fadeModeGroup")
         window.fade_mode_group.set_value("sequential")
-        window.fade_mode_group.setToolTip(
-            "SEQ: fade out then next · XFADE: overlapping panel FADE "
-            "(track fadein/fadeout still apply) · "
-            "HCUT: resonant high-cut kill with end fadeout, then next starts clean"
-        )
+        window.fade_mode_group.setToolTip("How the next track takes over")
         window.fade_mode_group.valueChanged.connect(window.on_fade_mode_changed)
+        for mode, tip in (
+            ("sequential", "Sequential: fade out finishes, then the next track starts"),
+            ("crossfade", "Crossfade: the next track overlaps the fade"),
+            ("high_cut", "High cut: a resonant filter closes, then the next track starts clean"),
+        ):
+            mode_btn = window.fade_mode_group.button_for(mode)
+            if mode_btn is not None:
+                mode_btn.setToolTip(tip)
         window.btn_fade_mode = None
 
         fade_ms_wrap = QWidget(hidden)
@@ -426,19 +427,24 @@ class MainWindowUi:
             alignment=Qt.AlignmentFlag.AlignVCenter,
         )
 
-        window.bpm_value_label = QLabel("—")
-        window.bpm_value_label.setObjectName("bpmValue")
-        window.bpm_value_label.setAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        window.bpm_label = window.bpm_value_label
-
         window.time_mode_group = SegmentButtonGroup(
             [("elapsed", "Elapsed"), ("remaining", "Remaining")],
         )
         window.time_mode_group.setObjectName("timeModeGroup")
         window.time_mode_group.set_value("elapsed")
         window.time_mode_group.valueChanged.connect(window.on_time_mode_changed)
+        for mode in ("loop", "next", "stop"):
+            mode_btn = window.playback_mode_group.button_for(mode)
+            if mode_btn is not None:
+                self._enlarge_control_button(mode_btn)
+        for mode in ("sequential", "crossfade", "high_cut"):
+            mode_btn = window.fade_mode_group.button_for(mode)
+            if mode_btn is not None:
+                self._enlarge_control_button(mode_btn)
+        for mode in ("elapsed", "remaining"):
+            mode_btn = window.time_mode_group.button_for(mode)
+            if mode_btn is not None:
+                self._enlarge_control_button(mode_btn)
 
         window.btn_space = QPushButton("ON AIR")
         window.btn_space.setObjectName("accentButtonSpace")
@@ -446,10 +452,17 @@ class MainWindowUi:
         window.btn_space.setAutoDefault(False)
         window.btn_space.setDefault(False)
         window.btn_space.setToolTip("Load preview to air (same as Space key)")
-        window.btn_space.setSizePolicy(
-            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
-        )
+        self._enlarge_control_button(window.btn_space, minimum_width=88)
         window.btn_space.clicked.connect(window.handle_space)
+
+        window.btn_escape = QPushButton("ESC")
+        window.btn_escape.setObjectName("segmentButton")
+        window.btn_escape.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        window.btn_escape.setAutoDefault(False)
+        window.btn_escape.setDefault(False)
+        window.btn_escape.setToolTip("Stop everything (same as Escape)")
+        self._enlarge_control_button(window.btn_escape)
+        window.btn_escape.clicked.connect(window.stop)
 
         window.time_large_label = QLabel("--:--")
         window.time_large_label.setObjectName("timeLarge")
@@ -465,27 +478,68 @@ class MainWindowUi:
         self._lock_time_label_width(window.time_large_label, "-00:00")
         self._lock_time_label_width(window.time_duration_label, "00:00")
 
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
-        bpm_caption = QLabel("BPM")
-        bpm_caption.setObjectName("sectionLabel")
-        self._apply_readout_font(window.bpm_value_label)
-        row.addWidget(bpm_caption, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(window.bpm_value_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        def make_fx_button(text: str, tip: str, handler) -> QPushButton:
+            btn = QPushButton(text)
+            btn.setObjectName("segmentButton")
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setToolTip(tip)
+            self._enlarge_control_button(btn)
+            btn.clicked.connect(handler)
+            return btn
+
+        window.btn_open_eq = make_fx_button(
+            "EQ", "Show or hide the equalizer", window.toggle_eq_window
+        )
+        window.btn_open_mixer = make_fx_button(
+            "MIXER", "Show or hide the audio mixer", window.toggle_mixer_window
+        )
+
+        time_pair = QWidget(section)
+        time_pair.setObjectName("timeReadout")
+        time_layout = QHBoxLayout(time_pair)
+        time_layout.setContentsMargins(0, 0, 0, 0)
+        time_layout.setSpacing(10)
+        time_layout.addWidget(window.time_large_label)
+        time_layout.addWidget(window.time_duration_label)
+        time_pair.setMinimumHeight(32)
+        time_pair.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+        )
+
+        bar = FlowFrame(section)
+        bar.setObjectName("controlButtonBar")
+        row = FlowLayout(bar)
+        row.setHorizontalSpacing(8)
+        row.setVerticalSpacing(6)
+        row.addWidget(window.playback_mode_group)
+        row.addWidget(window.fade_mode_group)
+        row.addWidget(window.btn_open_eq)
+        row.addWidget(window.btn_open_mixer)
+        row.addWidget(window.btn_space)
+        row.addWidget(window.btn_escape)
+        row.addWidget(window.time_mode_group)
+        row.addWidget(time_pair)
+        layout.addWidget(bar)
+
         window.mode_status_label = QLabel("")
         window.mode_status_label.setObjectName("modeStatus")
+        window.mode_status_label.setWordWrap(True)
+        window.mode_status_label.setMinimumWidth(0)
+        window.mode_status_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
         window.mode_status_label.setAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
         self._apply_readout_font(window.mode_status_label)
-        row.addWidget(window.mode_status_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addStretch(1)
-        row.addWidget(window.btn_space, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(window.time_mode_group, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(window.time_large_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(window.time_duration_label, 0, Qt.AlignmentFlag.AlignVCenter)
-        layout.addLayout(row)
+        layout.addWidget(window.mode_status_label)
+
+        panel_policy = section.sizePolicy()
+        panel_policy.setHeightForWidth(True)
+        section.setSizePolicy(panel_policy)
 
         window.time_current_label = window.time_large_label
         window.time_total_label = window.time_duration_label
@@ -497,8 +551,20 @@ class MainWindowUi:
         return section
 
     @staticmethod
+    def _enlarge_control_button(button: QPushButton, *, minimum_width: int = 64) -> None:
+        from PyQt6.QtGui import QFont, QFontMetrics
+
+        font = QFont(button.font())
+        font.setBold(True)
+        font.setPixelSize(13)
+        button.setFont(font)
+        text_width = QFontMetrics(font).horizontalAdvance(button.text()) + 28
+        button.setMinimumSize(max(minimum_width, text_width), 32)
+        button.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+
+    @staticmethod
     def _apply_readout_font(label: QLabel):
-        """BPM value and mode line: bold 16px."""
+        """Mode line: bold 16px."""
         from PyQt6.QtGui import QFont
 
         font = QFont(label.font())

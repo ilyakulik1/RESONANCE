@@ -10,7 +10,6 @@ from PyQt6.QtMultimedia import QMediaPlayer
 from app.constants import FADE_PRESETS_MS, fade_preset_label
 from app.eq_dsp import HIGH_CUT_Q_DEFAULT, HIGH_CUT_Q_MAX, HIGH_CUT_Q_MIN
 from app.playlist_io import (
-    get_item_bpm,
     get_item_color,
     get_item_duration,
     get_item_file_path,
@@ -361,7 +360,6 @@ class RemoteBridge(QObject):
                             "name": player.get_track_display_name(item, path),
                             "duration_ms": get_item_duration(item),
                             "notes": get_item_notes(item),
-                            "bpm": get_item_bpm(item),
                             "color": get_item_color(item),
                             "missing": is_item_file_missing(item),
                             "playing": item is playing_item,

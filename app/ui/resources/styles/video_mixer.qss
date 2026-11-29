@@ -1,5 +1,33 @@
 /* Video Mixer panel */
 
+QTabWidget#mixerSideTabs::pane {
+    border: none;
+    background-color: {{colors.bg_primary}};
+    top: -1px;
+}
+
+QTabWidget#mixerSideTabs QTabBar::tab {
+    background-color: transparent;
+    color: {{colors.text_muted}};
+    padding: 4px 14px;
+    margin-right: 2px;
+    border: none;
+    font-size: {{typography.size_sm}};
+    font-weight: bold;
+}
+
+QTabWidget#mixerSideTabs QTabBar::tab:selected {
+    color: {{colors.accent}};
+}
+
+QTabWidget#mixerSideTabs QTabBar::tab:hover:!selected {
+    color: {{colors.text_primary}};
+}
+
+QWidget#scriptView {
+    background-color: {{colors.bg_primary}};
+}
+
 QWidget#videoMixerPanel {
     background-color: {{colors.bg_primary}};
     min-width: 300px;

@@ -15,7 +15,6 @@ from PyQt6.QtWidgets import (
 
 from app.analysis_cache import load_peaks
 from app.playlist_io import (
-    BPM_ROLE,
     COLOR_ROLE,
     DURATION_ROLE,
     NOTES_ROLE,
@@ -46,19 +45,6 @@ def _duration_from_index(index) -> int | None:
         return None
 
 
-def _bpm_from_index(index) -> float | None:
-    value = index.data(BPM_ROLE)
-    if value is None:
-        return None
-    try:
-        bpm = float(value)
-    except (TypeError, ValueError):
-        return None
-    if bpm <= 0:
-        return None
-    return bpm
-
-
 def _color_from_index(index) -> QColor | None:
     value = index.data(COLOR_ROLE)
     if value is None:
@@ -78,18 +64,11 @@ def _notes_from_index(index) -> list[str]:
     return normalize_notes(index.data(NOTES_ROLE))
 
 
-def _format_bpm(bpm: float) -> str:
-    if bpm == int(bpm):
-        return str(int(bpm))
-    return f"{bpm:.1f}"
-
-
 @dataclass(frozen=True)
 class _ColumnLayout:
     index_rect: QRect
     name_rect: QRect
     time_rect: QRect
-    bpm_rect: QRect
     stems_rect: QRect | None
     note_rects: tuple[tuple[str, QRect], ...]
     wave_rect: QRect | None
@@ -139,13 +118,12 @@ class PlaylistItemDelegate(QStyledItemDelegate):
         fm = option.fontMetrics
         return fm.height() + 2
 
-    def _meta_widths(self, fm, *, row_count: int) -> tuple[int, int, int]:
-        """Index, time, and BPM columns sized for the playlist font."""
+    def _meta_widths(self, fm, *, row_count: int) -> tuple[int, int]:
+        """Index and time columns sized for the playlist font."""
         pad = self.META_PAD
         index_w = fm.horizontalAdvance(str(max(int(row_count), 1))) + pad
         time_w = fm.horizontalAdvance("0:00:00") + pad
-        bpm_w = fm.horizontalAdvance("000.0") + pad
-        return index_w, time_w, bpm_w
+        return index_w, time_w
 
     def _note_badge_width(self, text: str) -> int:
         width = QFontMetrics(self._badge_font).horizontalAdvance(text) + self.META_PAD * 2
@@ -171,18 +149,12 @@ class PlaylistItemDelegate(QStyledItemDelegate):
             top_band = rect
 
         badge_y = top_band.top() + (top_band.height() - badge_h) // 2
-        index_w, time_w, bpm_w = self._meta_widths(fm, row_count=row_count)
+        index_w, time_w = self._meta_widths(fm, row_count=row_count)
 
         index_rect = QRect(inner_left, badge_y, index_w, badge_h)
 
-        bpm_rect = QRect(
-            inner_right - bpm_w,
-            badge_y,
-            bpm_w,
-            badge_h,
-        )
         time_rect = QRect(
-            bpm_rect.left() - self.COL_GAP - time_w,
+            inner_right - time_w,
             badge_y,
             time_w,
             badge_h,
@@ -226,7 +198,6 @@ class PlaylistItemDelegate(QStyledItemDelegate):
             index_rect=index_rect,
             name_rect=name_rect,
             time_rect=time_rect,
-            bpm_rect=bpm_rect,
             stems_rect=stems_rect,
             note_rects=tuple(note_rects),
             wave_rect=wave_rect,
@@ -607,8 +578,6 @@ class PlaylistItemDelegate(QStyledItemDelegate):
         plain_fg = self._color("text_secondary", "#c5d0dc")
         index_text = str(row + 1)
         duration_text = format_time_ms(_duration_from_index(index))
-        bpm_value = _bpm_from_index(index)
-        bpm_text = _format_bpm(bpm_value) if bpm_value is not None else "—"
 
         self._draw_badge(
             painter,
@@ -642,14 +611,6 @@ class PlaylistItemDelegate(QStyledItemDelegate):
             duration_text,
             bg=clear,
             fg=plain_fg,
-            font=item_font,
-        )
-        self._draw_badge(
-            painter,
-            layout.bpm_rect,
-            bpm_text,
-            bg=clear,
-            fg=self._color("accent", "#2ad4ea"),
             font=item_font,
         )
 

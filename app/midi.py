@@ -114,6 +114,65 @@ def midi_available() -> bool:
     return rtmidi is not None
 
 
+_coremidi_ok: bool | None = None
+
+
+def coremidi_client_available() -> bool:
+    """True when CoreMIDI accepts a client.
+
+    ``rtmidi`` throws ``RtMidiError`` out of a non-throwing C++ frame when
+    ``MIDIClientCreate`` fails (status -304), which aborts the process. Probe
+    with CoreMIDI directly and skip MIDI instead of calling into rtmidi.
+    """
+    global _coremidi_ok
+    if _coremidi_ok is not None:
+        return _coremidi_ok
+    if not midi_available():
+        _coremidi_ok = False
+        return False
+    try:
+        import ctypes
+
+        cf = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        midi = ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/CoreMIDI.framework/CoreMIDI"
+        )
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+        ]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        midi.MIDIClientCreate.restype = ctypes.c_int32
+        midi.MIDIClientCreate.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        midi.MIDIClientDispose.restype = ctypes.c_int32
+        midi.MIDIClientDispose.argtypes = [ctypes.c_uint32]
+        # Same default name RtMidi uses, so a refusal matches what MidiIn() would hit.
+        name = cf.CFStringCreateWithCString(None, b"RtMidi Input Client", 0x0600)
+        client = ctypes.c_uint32(0)
+        status = int(midi.MIDIClientCreate(name, None, None, ctypes.byref(client)))
+        if name:
+            cf.CFRelease(name)
+        if status == 0 and client.value:
+            midi.MIDIClientDispose(client)
+            _coremidi_ok = True
+        else:
+            print(f"MIDI input unavailable (CoreMIDI status {status}).")
+            _coremidi_ok = False
+    except Exception as exc:
+        print(f"MIDI input unavailable ({exc}).")
+        _coremidi_ok = False
+    return _coremidi_ok
+
+
 class MidiHub(QObject):
     """Opens every MIDI input (plus a virtual port) and routes MIDI controls."""
 
@@ -142,6 +201,8 @@ class MidiHub(QObject):
 
     def start(self) -> None:
         if self._alive:
+            return
+        if not coremidi_client_available():
             return
         self._alive = True
         self._open_virtual()
@@ -258,7 +319,7 @@ class MidiHub(QObject):
             self._dispatch_button(target, int(velocity) > 0)
 
     def _open_virtual(self) -> None:
-        if not midi_available() or self._virtual is not None:
+        if not midi_available() or not self._alive or self._virtual is not None:
             return
         try:
             port = rtmidi.MidiIn()
@@ -284,6 +345,8 @@ class MidiHub(QObject):
                     self._ports[name] = opened
 
     def _list_port_names(self) -> list[str]:
+        if not self._alive:
+            return []
         probe = None
         try:
             probe = rtmidi.MidiIn()
@@ -295,6 +358,8 @@ class MidiHub(QObject):
                 self._close_port(probe)
 
     def _open_named_port(self, name: str):
+        if not self._alive:
+            return None
         probe = None
         try:
             probe = rtmidi.MidiIn()

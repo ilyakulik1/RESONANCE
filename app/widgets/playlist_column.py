@@ -165,7 +165,7 @@ class PlaylistColumnPanel(QFrame):
         )
         add_tool(
             "bpm_one",
-            "Re-analyze selected track (BPM + waveform)",
+            "Re-analyze selected track (waveform and loudness)",
             lambda: self._with_current(window.analyze_selected_file),
         )
         add_tool(

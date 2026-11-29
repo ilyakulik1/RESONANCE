@@ -58,7 +58,7 @@ def allows_bpm_loudness_analysis(
     file_path: str | None = None,
     duration_ms: int | None = None,
 ) -> bool:
-    """False for tracks longer than ANALYSIS_MAX_DURATION_MS (BPM/loudness skip)."""
+    """False for tracks longer than ANALYSIS_MAX_DURATION_MS."""
     dur = duration_ms
     if dur is None and file_path:
         dur = get_audio_duration_ms(file_path)

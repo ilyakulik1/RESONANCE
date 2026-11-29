@@ -5,7 +5,7 @@ Layout::
     MyProject/
       project.json
       media/          # audio / video / image files owned by the project
-      analysis/       # BPM + waveform NPZ cache
+      analysis/       # waveform and loudness cache
       scene_thumbs/   # video mixer scene thumbnails
 """
 
@@ -32,6 +32,7 @@ from app.analysis_cache import (
 from app.config import get_config_path
 from app.constants import MAX_PLAYLISTS
 from app.playlist_io import is_track_instance_id, merge_note_catalog
+from app.script_sheet import normalize_script
 from app.stems import set_stems_dir
 
 PROJECT_FILENAME = "project.json"
@@ -225,6 +226,7 @@ class ProjectState:
     track_stems: dict[str, dict] = field(default_factory=dict)
     video_mixer: dict | None = None
     note_labels: list[str] = field(default_factory=list)
+    script: dict | None = None
 
     @property
     def playlists(self) -> list[ProjectPlaylistState]:
@@ -334,6 +336,27 @@ def _column_state_from_dict(entry: dict, root: Path) -> ProjectColumnState:
     return ProjectColumnState(tabs=tabs, active_tab=active)
 
 
+def script_dict_for_storage(data: dict, root: Path | str) -> dict | None:
+    """Copy a script sheet with the PDF path stored relative to the project."""
+    payload = normalize_script(data)
+    if payload is None:
+        return None
+    path = payload.get("pdf") or ""
+    if isinstance(path, str) and path.strip():
+        payload["pdf"] = to_project_path(path, root)
+    return payload
+
+
+def script_dict_from_storage(data: dict, root: Path | str) -> dict | None:
+    """Resolve a stored script sheet against the project root."""
+    payload = copy.deepcopy(data)
+    path = payload.get("pdf")
+    if isinstance(path, str) and path.strip():
+        abs_path, _exists = resolve_project_path(path, root)
+        payload["pdf"] = abs_path
+    return normalize_script(payload)
+
+
 def _stem_dict_for_storage(data: dict, root: Path | str) -> dict:
     payload = dict(data)
     for key in ("vocals_path", "instrumental_path"):
@@ -423,6 +446,11 @@ def _payload_from_state(state: ProjectState, root: Path, name: str) -> dict:
             else None
         ),
         "note_labels": merge_note_catalog(state.note_labels),
+        "script": (
+            script_dict_for_storage(state.script, root)
+            if isinstance(state.script, dict)
+            else None
+        ),
     }
 
 
@@ -494,13 +522,34 @@ class _MixerSaveJob:
         _write_json_atomic(self.path, data)
 
 
+@dataclass
+class _ScriptSaveJob:
+    path: Path
+    root: Path
+    script: dict | None
+
+    def run(self) -> None:
+        if not self.path.is_file():
+            return
+        ensure_project_dirs(self.root)
+        with open(self.path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        data = loaded if isinstance(loaded, dict) else {}
+        time.sleep(0)
+        if isinstance(self.script, dict):
+            data["script"] = script_dict_for_storage(self.script, self.root)
+        else:
+            data["script"] = None
+        _write_json_atomic(self.path, data)
+
+
 class _ProjectWriter:
     """Single background thread; coalesces consecutive saves to the same file."""
 
     def __init__(self, signals: ProjectSaveSignals):
         self._signals = signals
         self._cond = threading.Condition()
-        self._jobs: deque[_FullSaveJob | _MixerSaveJob] = deque()
+        self._jobs: deque[_FullSaveJob | _MixerSaveJob | _ScriptSaveJob] = deque()
         self._stop = False
         self._running = False
         self._thread = threading.Thread(
@@ -508,7 +557,7 @@ class _ProjectWriter:
         )
         self._thread.start()
 
-    def submit(self, job: _FullSaveJob | _MixerSaveJob) -> None:
+    def submit(self, job: _FullSaveJob | _MixerSaveJob | _ScriptSaveJob) -> None:
         with self._cond:
             self._coalesce(job)
             self._cond.notify_all()
@@ -530,15 +579,22 @@ class _ProjectWriter:
             self._cond.notify_all()
         self._thread.join(timeout=8)
 
-    def _coalesce(self, job: _FullSaveJob | _MixerSaveJob) -> None:
-        if self._jobs and self._jobs[-1].path == job.path:
-            last = self._jobs[-1]
-            if isinstance(job, _FullSaveJob):
-                self._jobs[-1] = job
-            elif isinstance(last, _FullSaveJob):
+    def _coalesce(self, job: _FullSaveJob | _MixerSaveJob | _ScriptSaveJob) -> None:
+        if not self._jobs or self._jobs[-1].path != job.path:
+            self._jobs.append(job)
+            return
+        last = self._jobs[-1]
+        if isinstance(job, _FullSaveJob):
+            self._jobs[-1] = job
+            return
+        if isinstance(last, _FullSaveJob):
+            if isinstance(job, _MixerSaveJob):
                 last.state.video_mixer = job.mixer
-            else:
-                self._jobs[-1] = job
+            elif isinstance(job, _ScriptSaveJob):
+                last.state.script = job.script
+            return
+        if type(last) is type(job):
+            self._jobs[-1] = job
             return
         self._jobs.append(job)
 
@@ -693,6 +749,10 @@ def read_project_state(root: Path | str) -> ProjectState | None:
     if not isinstance(raw_labels, (list, tuple)):
         raw_labels = []
     note_labels = merge_note_catalog([*raw_labels, *harvested_notes])
+    script = None
+    raw_script = data.get("script")
+    if isinstance(raw_script, dict):
+        script = script_dict_from_storage(raw_script, root_path)
     return ProjectState(
         name=name,
         columns=columns,
@@ -703,6 +763,7 @@ def read_project_state(root: Path | str) -> ProjectState | None:
         track_stems=track_stems,
         video_mixer=video_mixer,
         note_labels=note_labels,
+        script=script,
     )
 
 
@@ -839,6 +900,18 @@ class ProjectManager:
                 path=self.project_file,
                 root=Path(self.root),
                 mixer=mixer,
+            )
+        )
+        if wait:
+            self.flush_save()
+
+    def save_script_patch(self, script: dict | None, *, wait: bool = False) -> None:
+        """Queue a PDF-script patch without walking the playlists."""
+        self._writer.submit(
+            _ScriptSaveJob(
+                path=self.project_file,
+                root=Path(self.root),
+                script=copy.deepcopy(script) if isinstance(script, dict) else None,
             )
         )
         if wait:
