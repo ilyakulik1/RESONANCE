@@ -242,6 +242,7 @@ class AudioPlayer(QMainWindow):
         # (same as pre-mixer) so timeline/crossfade math stays unchanged.
         self._mix_bus.set_master_gain(1.0)
         self.config_path = get_config_path("config.json")
+        self._recent_projects: list[str] = []
         self.project = ProjectManager(_peek_saved_project_root())
         self.project.save_signals.failed.connect(self._on_project_save_failed)
         self._save_as_copied.connect(self._on_save_as_copied)
@@ -260,6 +261,7 @@ class AudioPlayer(QMainWindow):
         self._track_stem_state: dict[str, TrackStemState] = {}
         self._track_note_labels: list[str] = merge_note_catalog(None)
         self._edit_history = EditHistory()
+        self._project_dirty = False
         self._eq_bound_path: str | None = None
         self._eq_bound_item = None
         self._displayed_track_key: str | None = None
@@ -2366,6 +2368,7 @@ class AudioPlayer(QMainWindow):
                 self.project.save_raw(self._build_project_state())
                 return
             self.project.save_script_patch(self._script_sheet)
+            self._project_dirty = True
         except Exception as exc:
             print(f"Error saving PDF script: {exc}")
 
@@ -2475,53 +2478,44 @@ class AudioPlayer(QMainWindow):
         window = getattr(self, "_script_window", None)
         panel = getattr(self, "_script_panel", None)
         if window is not None and window.isActiveWindow():
-            return window.view
-        if panel is not None and panel.current_cue() is not None:
+            return window.view if window.view.step_mark() is not None else None
+        if panel is not None and panel.step_mark() is not None:
             return panel
-        if window is not None and window.view.current_cue() is not None:
-            return window.view
-        if panel is not None:
-            return panel
-        if window is not None:
-            return window.view
         return None
 
     def _step_script_on_space(self) -> bool:
         view = self._script_step_view()
         if view is None:
             return False
-        cues = view.ordered_cues()
-        if not cues:
-            return False
-        current = view.current_cue()
+        current = view.step_mark()
         if current is None:
-            playlist_num, item = self.get_selected_track()
-            track_id = get_item_track_id(item) if item is not None else ""
-            current = next((cue for cue in cues if cue.track_id == track_id), cues[0])
-        index = next((i for i, cue in enumerate(cues) if cue.id == current.id), 0)
+            return False
+        cues = view.ordered_cues()
+        index = next((i for i, cue in enumerate(cues) if cue.id == current.id), None)
+        if index is None:
+            return False
         following = cues[index + 1] if index + 1 < len(cues) else None
         self._script_reveal_suppressed = True
         try:
             self._focus_script_track(current.track_id)
             self.take_preview_to_air(space_triggered=True)
+            if following is not None:
+                self._focus_script_track(following.track_id)
         finally:
             self._script_reveal_suppressed = False
-        if following is None:
-            for script in self._script_views():
-                script.reveal_cue(current.id)
-            return True
+        target = following or current
         for script in self._script_views():
-            script.reveal_cue(following.id)
+            script.reveal_cue(target.id)
         return True
 
     def _reveal_script_note(self, item) -> None:
-        if self._script_reveal_suppressed or not self._script_follow_selection:
+        if self._script_reveal_suppressed:
             return
-        track_id = get_item_track_id(item)
-        if not track_id:
-            return
+        track_id = get_item_track_id(item) if item is not None else ""
         for view in self._script_views():
-            view.reveal_track(track_id)
+            if self._script_follow_selection and track_id and view.reveal_track(track_id):
+                continue
+            view.select_track(track_id or "")
 
     def _focus_script_track(self, track_id: str) -> None:
         wanted = str(track_id or "").strip()
@@ -2835,6 +2829,7 @@ class AudioPlayer(QMainWindow):
             self._track_eq_state.pop(key, None)
         else:
             self._track_eq_state[key] = data
+        self._project_dirty = True
 
     def _bind_eq_to_path(self, file_path: str | None) -> None:
         if not hasattr(self, "file_properties_panel"):
@@ -3328,6 +3323,7 @@ class AudioPlayer(QMainWindow):
         else:
             stem_state = TrackStemState.from_paths(paths)
         self._track_stem_state[instance_key] = stem_state
+        self._project_dirty = True
         if item is not None:
             set_item_has_stems(item, True)
             widget = item.listWidget()
@@ -4780,6 +4776,8 @@ class AudioPlayer(QMainWindow):
         act_open = QAction("Open Project…", self)
         act_open.triggered.connect(self.open_project)
         menu.addAction(act_open)
+        self._recent_projects_menu = menu.addMenu("Recent Projects")
+        self._recent_projects_menu.aboutToShow.connect(self._sync_recent_projects_menu)
         menu.addSeparator()
         act_save = QAction("Save Project", self)
         act_save.setShortcut("Ctrl+S")
@@ -4821,6 +4819,23 @@ class AudioPlayer(QMainWindow):
             can_redo = True
         self._act_undo.setEnabled(can_undo)
         self._act_redo.setEnabled(can_redo)
+
+    def _sync_recent_projects_menu(self) -> None:
+        self._recent_projects_menu.clear()
+        if not self._recent_projects:
+            act = QAction("No recent projects", self)
+            act.setEnabled(False)
+            self._recent_projects_menu.addAction(act)
+            return
+        for path in self._recent_projects:
+            name = Path(path).name
+            act = QAction(name, self)
+            act.triggered.connect(lambda checked, p=path: self.open_project_at(p))
+            self._recent_projects_menu.addAction(act)
+        self._recent_projects_menu.addSeparator()
+        act_clear = QAction("Clear Recent Projects", self)
+        act_clear.triggered.connect(self._clear_recent_projects)
+        self._recent_projects_menu.addAction(act_clear)
 
     def _setup_view_menu(self) -> None:
         menu = self.menuBar().addMenu("View")
@@ -5653,6 +5668,7 @@ class AudioPlayer(QMainWindow):
             self.statusBar().showMessage("Nothing to undo", 2000)
             return
         self._restore_edit_snapshot(previous)
+        self._project_dirty = True
         self.statusBar().showMessage("Undone", 2000)
 
     def redo_playlist_edit(self) -> None:
@@ -5666,6 +5682,7 @@ class AudioPlayer(QMainWindow):
             self.statusBar().showMessage("Nothing to redo", 2000)
             return
         self._restore_edit_snapshot(nxt)
+        self._project_dirty = True
         self.statusBar().showMessage("Redone", 2000)
 
     def _drop_track_instance_settings(self, item) -> None:
@@ -6243,6 +6260,7 @@ class AudioPlayer(QMainWindow):
             if media_changed and hasattr(self, "file_browser"):
                 self.file_browser.refresh_project_tab()
             self._update_window_title()
+            self._project_dirty = False
         except Exception as exc:
             print(f"Error saving project: {exc}")
             QMessageBox.warning(self, "Project", f"Could not save project:\n{exc}")
@@ -6453,38 +6471,23 @@ class AudioPlayer(QMainWindow):
         self.save_config()
         self._update_window_title()
 
-    def open_project(self) -> None:
-        reply = QMessageBox.question(
-            self,
-            "Open Project",
-            "Save the current project before opening another?",
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No
-            | QMessageBox.StandardButton.Cancel,
-        )
-        if reply == QMessageBox.StandardButton.Cancel:
-            return
-        if reply == QMessageBox.StandardButton.Yes:
-            self.save_project(wait=True)
-        else:
-            self.project.cancel_pending_saves()
+    def _add_recent_project(self, path: str) -> None:
+        if path in self._recent_projects:
+            self._recent_projects.remove(path)
+        self._recent_projects.insert(0, path)
+        self._recent_projects = self._recent_projects[:10]
 
-        chosen = pick_existing_directory(
-            self,
-            "Open Project — select project folder",
-            str(self.project.root.parent),
-        )
-        if not chosen:
-            return
-        target = Path(chosen)
+    def _clear_recent_projects(self) -> None:
+        self._recent_projects = []
+        self.save_config()
+
+    def open_project_at(self, path: str) -> None:
+        target = Path(path)
         project_file = target / "project.json"
         if not project_file.is_file():
-            QMessageBox.warning(
-                self,
-                "Open Project",
-                "Selected folder has no project.json.",
-            )
+            QMessageBox.warning(self, "Open Project", "Selected folder has no project.json.")
             return
+        self._add_recent_project(str(target))
         self.project.open(target)
         state = self.project.load_raw()
         if state is None:
@@ -6496,6 +6499,35 @@ class AudioPlayer(QMainWindow):
         self.save_config()
         self._update_window_title()
         self.refresh_playlist_display()
+        self._project_dirty = False
+
+    def open_project(self) -> None:
+        if self._project_dirty:
+            reply = QMessageBox.question(
+                self,
+                "Open Project",
+                "Save the current project before opening another?",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No
+                | QMessageBox.StandardButton.Cancel,
+            )
+            if reply == QMessageBox.StandardButton.Cancel:
+                return
+            if reply == QMessageBox.StandardButton.Yes:
+                self.save_project(wait=True)
+            else:
+                self.project.cancel_pending_saves()
+        else:
+            self.project.cancel_pending_saves()
+
+        chosen = pick_existing_directory(
+            self,
+            "Open Project — select project folder",
+            str(self.project.root.parent),
+        )
+        if not chosen:
+            return
+        self.open_project_at(chosen)
 
     def _apply_project_state(self, state: ProjectState) -> None:
         if getattr(self, "_edit_history", None) is not None:
@@ -6656,6 +6688,13 @@ class AudioPlayer(QMainWindow):
         try:
             with open(self.config_path, 'r', encoding='utf-8') as f:
                 config = json.load(f)
+
+            # Restore recent projects
+            recent = config.get("recent_projects")
+            if isinstance(recent, list):
+                self._recent_projects = [p for p in recent if isinstance(p, str) and os.path.isdir(p)]
+            else:
+                self._recent_projects = []
 
             # Timelines from project take precedence; config is a fallback for legacy
             if not self._track_timeline_state:
@@ -6904,6 +6943,7 @@ class AudioPlayer(QMainWindow):
         geometry = self.geometry()
         config = {
             "project_path": str(self.project.root),
+            "recent_projects": list(self._recent_projects),
             "playlist_columns": self.columns_spin.value(),
             "playback_mode": self.playback_mode,
             "space_advances_selection": self.space_advances_checkbox.isChecked(),
@@ -7246,6 +7286,7 @@ class AudioPlayer(QMainWindow):
             fade_in_ms=state.fade_in_ms,
             fade_out_ms=state.fade_out_ms,
         )
+        self._project_dirty = True
 
     def _save_current_timeline_state(self) -> None:
         if self._preview_displayed_track_path or self._preview_displayed_track_key:

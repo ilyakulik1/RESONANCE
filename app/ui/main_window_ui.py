@@ -253,7 +253,7 @@ class MainWindowUi:
         layout.setContentsMargins(0, 0, 0, 2)
         layout.setSpacing(2)
 
-        control_row_height = get_token_int("sizes.stepper_value", 26)
+        control_row_height = get_token_int("button_sizes.stepper_value_height", 26)
 
         window.btn_previous = None
         window.btn_next = None
@@ -446,13 +446,17 @@ class MainWindowUi:
             if mode_btn is not None:
                 self._enlarge_control_button(mode_btn)
 
+        # ON AIR — тот же размер, что и соседние сегментные кнопки
+        accent_h = get_token_int("button_sizes.segment_height", 20)
+        accent_pad_x = get_token_int("button_sizes.segment_padding_x", 6)
         window.btn_space = QPushButton("ON AIR")
         window.btn_space.setObjectName("accentButtonSpace")
         window.btn_space.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         window.btn_space.setAutoDefault(False)
         window.btn_space.setDefault(False)
         window.btn_space.setToolTip("Load preview to air (same as Space key)")
-        self._enlarge_control_button(window.btn_space, minimum_width=88)
+        window.btn_space.setFixedHeight(accent_h)
+        window.btn_space.setStyleSheet(f"padding: 0 {accent_pad_x}px;")
         window.btn_space.clicked.connect(window.handle_space)
 
         window.btn_escape = QPushButton("ESC")
@@ -608,7 +612,9 @@ class MainWindowUi:
         window.btn_refresh_devices = QPushButton("↻")
         window.btn_refresh_devices.setObjectName("deviceRefreshButton")
         window.btn_refresh_devices.setToolTip("Refresh audio output device list")
-        window.btn_refresh_devices.setFixedSize(22, 18)
+        refresh_w = get_token_int("button_sizes.refresh_width", 22)
+        refresh_h = get_token_int("button_sizes.refresh_height", 18)
+        window.btn_refresh_devices.setFixedSize(refresh_w, refresh_h)
         window.btn_refresh_devices.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         window.btn_refresh_devices.setAutoDefault(False)
         window.btn_refresh_devices.setDefault(False)
@@ -744,34 +750,61 @@ class MainWindowUi:
             waveform.setObjectName("previewWaveform")
         setattr(window, waveform_attr, waveform)
 
-        tool_px = get_token_int("sizes.tool_button", 18)
-        icon_px = get_token_int("sizes.icon", 14)
-        btn_h = tool_px
-        btn_w = tool_px * 2
+        # Transport buttons (play / pause / stop)
+        transport_h = get_token_int("button_sizes.transport_height", 32)
+        transport_w = get_token_int("button_sizes.transport_width", 64)
+        transport_icon = get_token_int("button_sizes.transport_icon", 16)
+
+        # Tool buttons (1:1, rewind, RES, eject)
+        tool_h = get_token_int("button_sizes.tool_height", 24)
+        tool_w = get_token_int("button_sizes.tool_width", 48)
+        tool_icon = get_token_int("button_sizes.tool_icon", 14)
+
+        # Eject button
+        eject_h = get_token_int("button_sizes.eject_height", 32)
+        eject_w = get_token_int("button_sizes.eject_width", 64)
+        eject_icon = get_token_int("button_sizes.eject_icon", 14)
+
+        # Small tool buttons (AUTO, RES toggle)
+        small_tool_h = get_token_int("button_sizes.small_tool_height", 18)
+
+        btn_h = transport_h
+        btn_w = transport_w
 
         # Сетка 2 колонки, как раньше
         wave_tools = QGridLayout()
         wave_tools.setSpacing(4)
         wave_tools.setContentsMargins(0, 0, 0, 0)
 
-        def make_icon_btn(name: str, tip: str, slot) -> QPushButton:
+        def make_icon_btn(name: str, tip: str, slot, *, icon_px: int, btn_width: int, btn_height: int) -> QPushButton:
+            """Создать кнопку с иконкой (play/pause/stop/rewind/eject).
+
+            icon_px     — размер иконки (px)
+            btn_width   — ширина кнопки (px)
+            btn_height  — высота кнопки (px)
+            """
             btn = QPushButton()
             btn.setObjectName("waveformToolButton")
             btn.setToolTip(tip)
             btn.setIcon(load_icon(window, name, icon_px))
             btn.setIconSize(icon_size(icon_px))
-            btn.setFixedSize(btn_w, btn_h)
+            btn.setFixedSize(btn_width, btn_height)
             btn.clicked.connect(slot)
             self._transport_button(btn)
             return btn
 
-        def make_text_btn(text: str, tip: str, *, checkable: bool = False) -> QPushButton:
+        def make_text_btn(text: str, tip: str, *, checkable: bool = False, btn_width: int, btn_height: int) -> QPushButton:
+            """Создать текстовую кнопку (1:1, RES, AUTO).
+
+            btn_width   — ширина кнопки (px)
+            btn_height  — высота кнопки (px)
+            """
             btn = QPushButton(text)
             btn.setObjectName(
                 "previewTextToolButton" if preview else "waveformToolButton"
             )
             btn.setToolTip(tip)
-            btn.setFixedSize(btn_w, btn_h)
+            btn.setFixedSize(btn_width, btn_height)
             if checkable:
                 btn.setCheckable(True)
             self._transport_button(btn)
@@ -779,12 +812,15 @@ class MainWindowUi:
 
         row_i = 0
         if play_slot and pause_slot and stop_slot:
-            btn_play = make_icon_btn("play", "Play" if not preview else "Preview play", play_slot)
+            btn_play = make_icon_btn("play", "Play" if not preview else "Preview play", play_slot,
+                                     icon_px=transport_icon, btn_width=transport_w, btn_height=transport_h)
             btn_pause = make_icon_btn(
-                "pause", "Pause" if not preview else "Preview pause", pause_slot
+                "pause", "Pause" if not preview else "Preview pause", pause_slot,
+                icon_px=transport_icon, btn_width=transport_w, btn_height=transport_h
             )
             btn_stop = make_icon_btn(
-                "stop", "Stop" if not preview else "Preview stop", stop_slot
+                "stop", "Stop" if not preview else "Preview stop", stop_slot,
+                icon_px=transport_icon, btn_width=transport_w, btn_height=transport_h
             )
             if preview:
                 window.btn_preview_play = btn_play
@@ -801,7 +837,8 @@ class MainWindowUi:
             wave_tools.addWidget(btn_stop, row_i, 0)
             if preview and autoplay_slot is not None:
                 btn_autoplay = make_text_btn(
-                    "AUTO", "Auto-play preview when selecting a track", checkable=True
+                    "AUTO", "Auto-play preview when selecting a track", checkable=True,
+                    btn_width=tool_w, btn_height=small_tool_h
                 )
                 btn_autoplay.setObjectName("previewAutoplayButton")
                 btn_autoplay.setChecked(False)
@@ -810,12 +847,14 @@ class MainWindowUi:
                 wave_tools.addWidget(btn_autoplay, row_i, 1)
             row_i += 1
 
-        btn_zoom_reset = make_text_btn("1:1", "Reset waveform zoom")
+        btn_zoom_reset = make_text_btn("1:1", "Reset waveform zoom",
+                                       btn_width=tool_w, btn_height=tool_h)
         btn_zoom_reset.setEnabled(False)
         btn_zoom_reset.clicked.connect(zoom_reset_slot)
         setattr(window, zoom_reset_attr, btn_zoom_reset)
 
-        btn_rewind_start = make_icon_btn("back_begin", "Rewind to start", rewind_slot)
+        btn_rewind_start = make_icon_btn("back_begin", "Rewind to start", rewind_slot,
+                                         icon_px=tool_icon, btn_width=tool_w, btn_height=tool_h)
         setattr(window, rewind_attr, btn_rewind_start)
 
         wave_tools.addWidget(btn_zoom_reset, row_i, 0)
@@ -823,7 +862,8 @@ class MainWindowUi:
         row_i += 1
 
         btn_waveform_res = make_text_btn(
-            "RES", "Higher waveform resolution when zoomed", checkable=True
+            "RES", "Higher waveform resolution when zoomed", checkable=True,
+            btn_width=tool_w, btn_height=tool_h
         )
         btn_waveform_res.setEnabled(False)
         btn_waveform_res.toggled.connect(res_slot)
@@ -832,9 +872,9 @@ class MainWindowUi:
 
         btn_eject = QPushButton()
         btn_eject.setObjectName("waveformToolButton")
-        btn_eject.setIcon(load_icon(window, "eject", icon_px))
-        btn_eject.setIconSize(icon_size(icon_px))
-        btn_eject.setFixedSize(btn_w, btn_h)
+        btn_eject.setIcon(load_icon(window, "eject", eject_icon))
+        btn_eject.setIconSize(icon_size(eject_icon))
+        btn_eject.setFixedSize(eject_w, eject_h)
         self._transport_button(btn_eject)
         if preview:
             btn_eject.setToolTip("Eject / clear preview")
@@ -915,8 +955,12 @@ class MainWindowUi:
 
     @staticmethod
     def _fade_mode_button(window: AudioPlayer, slot, *, tooltip: str = "") -> QToolButton:
-        icon_px = get_token_int("sizes.icon_button", 18)
-        btn_size = get_token_int("sizes.stepper_value", 26)
+        """Кнопка переключения режима fade (SEQ / XFADE / HCUT).
+
+        Использует размеры из button_sizes.segment_*.
+        """
+        icon_px = get_token_int("button_sizes.segment_height", 20)
+        btn_size = get_token_int("button_sizes.stepper_value_height", 26)
         btn = QToolButton()
         btn.setObjectName("fadeModeButton")
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
@@ -930,13 +974,17 @@ class MainWindowUi:
 
     @staticmethod
     def _icon_tool_button(window: AudioPlayer, name: str, slot, *, tooltip: str = "") -> QToolButton:
-        icon_px = get_token_int("sizes.icon", 12)
-        tool_px = get_token_int("sizes.tool_button", 16)
+        """Компактная иконка-кнопка (инструменты в панели контроля).
+
+        Использует размеры из button_sizes.tool_*.
+        """
+        icon_px = get_token_int("button_sizes.tool_icon", 14)
+        btn_size = get_token_int("button_sizes.tool_height", 24)
         btn = QToolButton()
         btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         btn.setIcon(load_icon(window, name, icon_px))
         btn.setIconSize(icon_size(icon_px))
-        btn.setFixedSize(tool_px, tool_px)
+        btn.setFixedSize(btn_size, btn_size)
         if tooltip:
             btn.setToolTip(tooltip)
         btn.clicked.connect(slot)
@@ -944,8 +992,11 @@ class MainWindowUi:
 
     @staticmethod
     def _icon_button(window: AudioPlayer, name: str, slot) -> QPushButton:
-        """Кнопка транспорта только с иконкой (play, pause, stop, …)."""
-        icon_px = get_token_int("sizes.icon", 12)
+        """Кнопка транспорта только с иконкой (play, pause, stop, …).
+
+        Использует размеры из button_sizes.transport_*.
+        """
+        icon_px = get_token_int("button_sizes.transport_icon", 16)
         btn = QPushButton()
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.setAutoDefault(False)

@@ -1,3 +1,24 @@
+/* ==========================================================================
+   Main window styles — размеры кнопок берутся из button_sizes в tokens.json
+
+   Ссылки на токены размеров:
+     {{button_sizes.transport_height}}     — play/pause/stop кнопки
+     {{button_sizes.transport_width}}
+     {{button_sizes.tool_height}}          — 1:1, rewind, RES кнопки
+     {{button_sizes.tool_width}}
+     {{button_sizes.eject_height}}         — eject кнопка
+     {{button_sizes.eject_width}}
+     {{button_sizes.accent_height}}        — ON AIR кнопка
+     {{button_sizes.accent_padding_x}}
+     {{button_sizes.segment_height}}       — PLAYBACK MODE, FADE MODE, presets
+     {{button_sizes.segment_padding_x}}
+     {{button_sizes.small_tool_height}}    — AUTO, RES toggle
+     {{button_sizes.refresh_width}}        — refresh устройств (↻)
+     {{button_sizes.refresh_height}}
+     {{button_sizes.stepper_value_height}} — stepper виджеты
+     {{button_sizes.stepper_btn_size}}     — кнопки ± у stepper
+   ========================================================================== */
+
 /* Main window layout widgets */
 
 QTabWidget#audioPropsTabs::pane {
@@ -62,14 +83,19 @@ QFrame#timeBlock {
     border-radius: {{radius.md}};
 }
 
+/* ----------------------------------------------------------------------
+   SEGMENT BUTTONS — кнопки сегментов и акцентные кнопки
+   PLAYBACK MODE (LOOP/NEXT/STOP), FADE MODE (SEQ/XFADE/HCUT),
+   TIME MODE (Elapsed/Remaining), fade preset кнопки, ON AIR
+   ---------------------------------------------------------------------- */
 QWidget#controlButtonBar QPushButton#segmentButton,
 QWidget#timeModeGroup QPushButton#segmentButton,
 QWidget#playbackModeGroup QPushButton#segmentButton,
 QWidget#fadeModeGroup QPushButton#segmentButton,
 QPushButton#accentButtonSpace {
-    min-height: 32px;
+    min-height: {{button_sizes.segment_height}};
     min-width: 64px;
-    padding: 4px 12px;
+    padding: 0 {{button_sizes.segment_padding_x}};
     font-size: 13px;
     font-weight: bold;
 }
@@ -79,6 +105,8 @@ QPushButton#accentButtonSpace {
     color: {{colors.text_on_accent}};
     font-weight: bold;
     min-width: 88px;
+    min-height: {{button_sizes.segment_height}};
+    padding: 0 {{button_sizes.segment_padding_x}};
     border: none;
 }
 
@@ -134,16 +162,20 @@ QLabel#previewTrackInfo {
     max-height: 16px;
 }
 
+/* ----------------------------------------------------------------------
+   REFRESH BUTTON — кнопка обновления списка устройств (↻)
+   Расположена в header секции ON AIR.
+   ---------------------------------------------------------------------- */
 QPushButton#deviceRefreshButton {
     background-color: {{colors.bg_control}};
     color: {{colors.text_primary}};
     border: none;
     font-size: {{typography.size_md}};
     padding: 0;
-    min-width: 22px;
-    max-width: 22px;
-    min-height: 18px;
-    max-height: 18px;
+    min-width: {{button_sizes.refresh_width}};
+    max-width: {{button_sizes.refresh_width}};
+    min-height: {{button_sizes.refresh_height}};
+    max-height: {{button_sizes.refresh_height}};
 }
 
 QPushButton#deviceRefreshButton:hover {
@@ -152,7 +184,7 @@ QPushButton#deviceRefreshButton:hover {
 
 QComboBox#airOutputCombo,
 QComboBox#previewOutputCombo {
-    min-height: {{sizes.button_min_height_sm}};
+    min-height: {{button_sizes.segment_height}};
     padding: {{spacing.xs}} {{spacing.sm}};
     background-color: {{colors.bg_control}};
     border-radius: {{radius.md}};
@@ -163,13 +195,17 @@ QFrame#timelineSection {
     background-color: {{colors.bg_primary}};
 }
 
+/* ----------------------------------------------------------------------
+   FADE MODE BUTTON — QToolButton переключения режима fade
+   Размер: квадрат, берётся из stepper_value_height.
+   ---------------------------------------------------------------------- */
 QToolButton#fadeModeButton {
     background-color: {{colors.bg_control}};
     border-radius: {{radius.lg}};
-    min-width: {{sizes.stepper_value}};
-    min-height: {{sizes.stepper_value}};
-    max-width: {{sizes.stepper_value}};
-    max-height: {{sizes.stepper_value}};
+    min-width: {{button_sizes.stepper_value_height}};
+    min-height: {{button_sizes.stepper_value_height}};
+    max-width: {{button_sizes.stepper_value_height}};
+    max-height: {{button_sizes.stepper_value_height}};
     padding: {{spacing.xs}};
 }
 
@@ -177,9 +213,13 @@ QToolButton#fadeModeButton:hover {
     background-color: {{colors.bg_control_hover}};
 }
 
-QPushButton#zoomResetButton,
+/* ----------------------------------------------------------------------
+   WAVEFORM TOOL BUTTONS — кнопки на waveform
+   waveformToolButton — play/pause/stop/rewind/RES/eject (размеры задаются в коде)
+   previewTextToolButton — AUTO, RES toggle (компактные текстовые)
+   ---------------------------------------------------------------------- */
 QPushButton#waveformToolButton {
-    min-height: {{sizes.button_min_height_sm}};
+    min-height: {{button_sizes.transport_height}};
     padding: {{spacing.xs}} {{spacing.sm}};
     font-size: {{typography.size_sm}};
 }
@@ -190,13 +230,13 @@ QPushButton#waveformToolButton:checked {
 }
 
 QPushButton#previewTextToolButton {
-    min-height: {{sizes.button_min_height_sm}};
+    min-height: {{button_sizes.small_tool_height}};
     padding: {{spacing.xs}} 3px;
     font-size: {{typography.size_xs}};
 }
 
 QPushButton#previewAutoplayButton {
-    min-height: {{sizes.button_min_height_sm}};
+    min-height: {{button_sizes.small_tool_height}};
     padding: {{spacing.xs}} 2px;
     font-size: 8px;
 }
@@ -229,8 +269,8 @@ QLabel#columnsValue {
 QPushButton#columnsBtn {
     min-width: 0px;
     min-height: 0px;
-    max-width: {{sizes.stepper_btn}};
-    max-height: {{sizes.stepper_btn}};
+    max-width: {{button_sizes.stepper_btn_size}};
+    max-height: {{button_sizes.stepper_btn_size}};
     padding: 0px;
     margin: 0px;
     border: none;
@@ -268,4 +308,3 @@ QProgressBar#analysisProgressBar::chunk {
     background-color: {{colors.accent}};
     border-radius: {{radius.sm}};
 }
-

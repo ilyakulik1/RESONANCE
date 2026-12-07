@@ -140,7 +140,6 @@ class PdfPageCanvas(QWidget):
         self._drop_label = ""
         self._describe_drop = None
         self._has_document = False
-        self.setToolTip("Drop a playlist track to draw a note across the page.")
 
     def bind(self, cues: list[ScriptCue]) -> None:
         self._cues = cues
@@ -515,25 +514,11 @@ class PdfPageCanvas(QWidget):
             self._move_anchor(self._press_cue, pos)
             self.update()
             return
-        cue = self._hit(pos)
         self.setCursor(
-            Qt.CursorShape.OpenHandCursor if cue is not None else Qt.CursorShape.ArrowCursor
+            Qt.CursorShape.OpenHandCursor
+            if self._hit(pos) is not None
+            else Qt.CursorShape.ArrowCursor
         )
-        if cue is not None:
-            label, _color, missing, empty, sample = self._appearance(cue)
-            if missing:
-                suffix = " Track is no longer in the playlist."
-            elif sample:
-                suffix = " Sample."
-            elif empty:
-                suffix = " Empty track, no audio file yet."
-            else:
-                suffix = ""
-            self.setToolTip(
-                f"{label}\nClick to load this track in preview. Drag the line to move it.{suffix}"
-            )
-        else:
-            self.setToolTip("Drop a playlist track to draw a note across the page.")
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton or self._press_cue is None:
@@ -695,11 +680,15 @@ class PdfScriptView(QWidget):
         self._fit = True
         self._zoom = 1.0
         self._cues: list[ScriptCue] = []
+        self._mark_armed = False
+        self._keep_mark_armed = False
         self._rendered: dict[int, tuple[int, int]] = {}
         self._layout_sig: tuple | None = None
         self._in_relayout = False
         self._import_pdf = None
         self._track_info = None
+        self._mark_armed = False
+        self._keep_mark_armed = False
 
         self._doc = QPdfDocument(self)
         self._doc.statusChanged.connect(self._on_pdf_status)
@@ -750,7 +739,8 @@ class PdfScriptView(QWidget):
         self._step_btn.setCheckable(True)
         self._step_btn.setChecked(False)
         self._step_btn.setToolTip(
-            "Space plays this mark's track, then jumps to the next mark."
+            "Space plays the selected mark, then jumps to the next. "
+            "With no mark selected, Space plays the playlist track."
         )
 
         toolbar.addWidget(self._open_btn)
@@ -782,7 +772,7 @@ class PdfScriptView(QWidget):
         self._scroll.viewport().setPalette(viewport_palette)
         self._canvas = PdfPageCanvas()
         self._canvas.edited.connect(self._on_canvas_edited)
-        self._canvas.trackFocusRequested.connect(self.trackFocusRequested)
+        self._canvas.trackFocusRequested.connect(self._on_canvas_track_focus)
         self._canvas.pdfDropped.connect(self.open_pdf_path)
         self._canvas.zoomRequested.connect(self._on_zoom_steps)
         self._canvas.bind(self._cues)
@@ -841,6 +831,20 @@ class PdfScriptView(QWidget):
                 return cue
         return None
 
+    def step_mark(self) -> ScriptCue | None:
+        """Mark chosen in the document. A playlist click does not arm Step."""
+        if not self._mark_armed:
+            return None
+        return self.current_cue()
+
+    def _on_canvas_track_focus(self, track_id: str) -> None:
+        self._mark_armed = True
+        self._keep_mark_armed = True
+        try:
+            self.trackFocusRequested.emit(track_id)
+        finally:
+            self._keep_mark_armed = False
+
     def ordered_cues(self) -> list[ScriptCue]:
         return sorted(self._cues, key=lambda cue: (cue.page, cue.y, cue.x, cue.id))
 
@@ -848,6 +852,7 @@ class PdfScriptView(QWidget):
         cue = next((item for item in self._cues if item.id == cue_id), None)
         if cue is None:
             return False
+        self._mark_armed = True
         point = self._cue_point(cue)
         if point is None:
             self._canvas._selected_id = cue.id
@@ -922,18 +927,6 @@ class PdfScriptView(QWidget):
             QMessageBox.warning(self, "PDF Script", "Choose a PDF file.")
             return
         same = self._same_file(path)
-        pending_clear = False
-        if not same and self._cues:
-            answer = QMessageBox.question(
-                self,
-                "Open PDF",
-                "Open a different PDF and clear the notes on this one?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-            pending_clear = True
         imported = path
         if self._import_pdf is not None:
             imported = self._import_pdf(path) or ""
@@ -953,11 +946,7 @@ class PdfScriptView(QWidget):
                 self._load_pdf_file(previous)
             QMessageBox.warning(self, "PDF Script", "Could not open that PDF.")
             return
-        if pending_clear:
-            self._cues.clear()
-            self._canvas.bind(self._cues)
-            self._page = 0
-        elif not same and not previous:
+        if not same and not previous:
             self._page = 0
         self._update_file_label()
         self._show_page()
@@ -1210,29 +1199,54 @@ class PdfScriptView(QWidget):
         apply()
         QTimer.singleShot(0, lambda: apply(True))
 
+    def select_track(self, track_id: str) -> None:
+        """Highlight this playlist track's note. Clears the highlight when it has none."""
+        if not self._keep_mark_armed:
+            self._mark_armed = False
+        wanted = str(track_id or "").strip()
+        current = self.current_cue()
+        if wanted and current is not None and current.track_id == wanted:
+            return
+        chosen = self._cue_for_track(wanted) if wanted else None
+        selected = chosen.id if chosen is not None else None
+        if self._canvas._selected_id == selected:
+            return
+        self._canvas._selected_id = selected
+        self._canvas.update()
+
     def reveal_track(self, track_id: str) -> bool:
         """Scroll a playlist track's note into view. Stays put when it is already visible."""
-        wanted = str(track_id or "").strip()
-        if not wanted:
+        if not self._keep_mark_armed:
+            self._mark_armed = False
+        cue = self._cue_for_track(str(track_id or "").strip())
+        if cue is None:
             return False
-        matches = [cue for cue in self._cues if cue.track_id == wanted]
-        if not matches:
+        point = self._cue_point(cue)
+        if point is None:
             return False
-        placed = [(cue, self._cue_point(cue)) for cue in matches]
-        placed = [(cue, point) for cue, point in placed if point is not None]
-        if not placed:
-            return False
-        visible = [(cue, point) for cue, point in placed if self._point_in_view(point)]
-        if visible:
-            cue, _point = min(visible, key=lambda item: self._distance_from_view_center(item[1]))
-            self._canvas._selected_id = cue.id
-            self._canvas.update()
-            return True
-        cue, point = min(placed, key=lambda item: self._distance_from_view_center(item[1]))
         self._canvas._selected_id = cue.id
         self._canvas.update()
-        self._scroll_to_point(point, cue.page)
+        if not self._point_in_view(point):
+            self._scroll_to_point(point, cue.page)
         return True
+
+    def _cue_for_track(self, track_id: str) -> ScriptCue | None:
+        wanted = str(track_id or "").strip()
+        if not wanted:
+            return None
+        matches = [cue for cue in self._cues if cue.track_id == wanted]
+        if not matches:
+            return None
+        placed = [
+            (cue, point)
+            for cue in matches
+            if (point := self._cue_point(cue)) is not None
+        ]
+        if not placed:
+            return matches[0]
+        visible = [(cue, point) for cue, point in placed if self._point_in_view(point)]
+        cue, _point = min(visible or placed, key=lambda item: self._distance_from_view_center(item[1]))
+        return cue
 
     def _cue_point(self, cue: ScriptCue) -> QPointF | None:
         rect = self._canvas.page_rect(cue.page)
