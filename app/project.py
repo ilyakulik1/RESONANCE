@@ -222,6 +222,7 @@ class ProjectState:
     playlist_columns: int = 2
     track_timelines: dict[str, dict] = field(default_factory=dict)
     track_eq: dict[str, dict] = field(default_factory=dict)
+    track_fx: dict[str, dict] = field(default_factory=dict)
     track_lufs: dict[str, float] = field(default_factory=dict)
     track_stems: dict[str, dict] = field(default_factory=dict)
     video_mixer: dict | None = None
@@ -429,6 +430,11 @@ def _payload_from_state(state: ProjectState, root: Path, name: str) -> dict:
         "track_eq": {
             _instance_key_for_storage(path, root): data
             for path, data in state.track_eq.items()
+        },
+        "track_fx": {
+            _instance_key_for_storage(path, root): data
+            for path, data in state.track_fx.items()
+            if isinstance(data, dict)
         },
         "track_lufs": {
             to_project_path(path, root): float(value)
@@ -709,6 +715,14 @@ def read_project_state(root: Path | str) -> ProjectState | None:
                 continue
             track_eq[_instance_key_from_storage(str(key), root_path)] = value
 
+    track_fx: dict[str, dict] = {}
+    raw_fx = data.get("track_fx")
+    if isinstance(raw_fx, dict):
+        for key, value in raw_fx.items():
+            if not isinstance(value, dict):
+                continue
+            track_fx[_instance_key_from_storage(str(key), root_path)] = value
+
     track_lufs: dict[str, float] = {}
     raw_lufs = data.get("track_lufs")
     if isinstance(raw_lufs, dict):
@@ -759,6 +773,7 @@ def read_project_state(root: Path | str) -> ProjectState | None:
         playlist_columns=columns_count,
         track_timelines=timelines,
         track_eq=track_eq,
+        track_fx=track_fx,
         track_lufs=track_lufs,
         track_stems=track_stems,
         video_mixer=video_mixer,

@@ -24,6 +24,7 @@ from PyQt6.QtMultimedia import (
 from app.eq_curve import log_freq_axis
 from app.eq_dsp import EqProcessor, HighCutSweep
 from app.eq_state import EqState
+from app.fx_dsp import DelayProcessor, ReverbProcessor, TrackFxState
 from app.stems import STEM_INSTRUMENTAL, STEM_VOCALS
 
 _CHUNK_FRAMES = 2048
@@ -216,6 +217,9 @@ class PcmAirPlayer(QObject):
 
         self._eq = EqProcessor(channels=_TARGET_CHANNELS, sample_rate=44100.0)
         self._eq_state = EqState()
+        self._delay = DelayProcessor(channels=_TARGET_CHANNELS, sample_rate=44100.0)
+        self._reverb = ReverbProcessor(channels=_TARGET_CHANNELS, sample_rate=44100.0)
+        self._fx_state = TrackFxState()
         self._stem_enabled = False
         self._stem_paths: dict[str, str] = {}
         self._stem_eq = {
@@ -387,6 +391,25 @@ class PcmAirPlayer(QObject):
         finally:
             self._in_restart = False
 
+    def play_at(self, position_ms: int) -> None:
+        """Seek and start playback. A paused scrub cannot cancel this afterwards."""
+        if not self._path:
+            return
+        pos = max(0, int(position_ms))
+        if self._duration_ms > 0:
+            pos = min(pos, self._duration_ms)
+        self._seek_coalesce_timer.stop()
+        self._position_ms = pos
+        self._pending_seek_ms = pos
+        self._pending_seek_autoplay = True
+        self.positionChanged.emit(pos)
+        self._pending_seek_ms = pos
+        self._pending_seek_autoplay = True
+        self._seek_coalesce_timer.stop()
+        self._flush_coalesced_seek()
+        if self._playback_state != QMediaPlayer.PlaybackState.PlayingState:
+            self.play()
+
     def play(self) -> None:
         if not self._path:
             return
@@ -432,6 +455,8 @@ class PcmAirPlayer(QObject):
         self._frames_played = 0
         self._seek_frame = 0
         self._float_out_pending = np.zeros(0, dtype=np.float32)
+        self._delay.reset()
+        self._reverb.reset()
         with self._spectrum_lock:
             self._spectrum_pcm.fill(0.0)
             self._spectrum_db.fill(-90.0)
@@ -485,6 +510,9 @@ class PcmAirPlayer(QObject):
         self._sample_rate = rate
         self._eq.set_sample_rate(float(rate))
         self._eq.set_state(self._eq_state)
+        self._delay.set_sample_rate(float(rate))
+        self._reverb.set_sample_rate(float(rate))
+        self._apply_fx_params()
         for stem_id, proc in self._stem_eq.items():
             proc.set_sample_rate(float(rate))
             proc.set_state(self._stem_eq_state.get(stem_id) or EqState())
@@ -563,6 +591,32 @@ class PcmAirPlayer(QObject):
         """Live coefficient swap — no pipeline restart."""
         self._eq_state = state or EqState()
         self._eq.set_state(self._eq_state)
+
+    def set_fx_state(self, state: TrackFxState | None) -> None:
+        """Live delay/reverb swap — no pipeline restart."""
+        self._fx_state = state or TrackFxState()
+        self._apply_fx_params()
+
+    def _apply_fx_params(self) -> None:
+        fx = self._fx_state
+        self._delay.set_params(
+            enabled=fx.delay_on,
+            mix=fx.delay_mix,
+            time_ms=fx.delay_time_ms,
+            feedback=fx.delay_feedback,
+            tone=fx.delay_tone,
+        )
+        self._reverb.set_params(
+            enabled=fx.reverb_on,
+            mix=fx.reverb_mix,
+            time_s=fx.reverb_time,
+            feedback=fx.reverb_feedback,
+            tone=fx.reverb_tone,
+        )
+
+    def _apply_track_fx(self, samples: np.ndarray) -> np.ndarray:
+        samples = self._delay.process_interleaved(samples)
+        return self._reverb.process_interleaved(samples)
 
     def set_stem_mix(
         self,
@@ -770,7 +824,20 @@ class PcmAirPlayer(QObject):
         if self._master_fx is not None:
             self._master_fx.set_sample_rate(float(self._sample_rate))
 
-        if self._sink is not None and getattr(self, "_sink_rate", None) == rate:
+        device = (
+            self._device
+            if self._device and not self._device.isNull()
+            else QMediaDevices.defaultAudioOutput()
+        )
+        try:
+            device_key = bytes(device.id().data())
+        except Exception:
+            device_key = b""
+        if (
+            self._sink is not None
+            and getattr(self, "_sink_rate", None) == rate
+            and getattr(self, "_sink_device_key", None) == device_key
+        ):
             try:
                 self._sink.stop()
             except Exception:
@@ -784,14 +851,11 @@ class PcmAirPlayer(QObject):
                 pass
             self._sink.deleteLater()
             self._sink = None
+            self._sink_device_key = None
 
-        device = (
-            self._device
-            if self._device and not self._device.isNull()
-            else QMediaDevices.defaultAudioOutput()
-        )
         self._sink = QAudioSink(device, fmt, self)
         self._sink_rate = rate
+        self._sink_device_key = device_key
         # ~120 ms hardware buffer — absorbs brief decode stalls (e.g. video start).
         self._sink.setBufferSize(max(8192, self._sample_rate * _TARGET_CHANNELS * 2 // 8))
         self._sink.setVolume(self._output.effective_volume())
@@ -1010,6 +1074,8 @@ class PcmAirPlayer(QObject):
         self._decode_eof_generation = None
         self._ensure_sink()
         self._eq.reset()
+        self._delay.reset()
+        self._reverb.reset()
         for proc in self._stem_eq.values():
             proc.reset()
         if self._master_fx is not None:
@@ -1394,7 +1460,8 @@ class PcmAirPlayer(QObject):
                     break
             mixed = self._mix_stems(need_samples)
             if mixed is not None and mixed.size:
-                wet = self._high_cut.process_interleaved(mixed)
+                wet = self._apply_track_fx(mixed)
+                wet = self._high_cut.process_interleaved(wet)
                 self._emit_wet_pcm(wet)
             return
 
@@ -1417,6 +1484,7 @@ class PcmAirPlayer(QObject):
                 dry = self._float_pending[:take]
                 self._float_pending = self._float_pending[take:]
                 wet = self._eq.process_interleaved(dry)
+                wet = self._apply_track_fx(wet)
                 wet = self._high_cut.process_interleaved(wet)
                 self._emit_wet_pcm(wet)
 
@@ -1447,7 +1515,8 @@ class PcmAirPlayer(QObject):
                     break
             mixed = self._mix_stems(need_samples)
             if mixed is not None and mixed.size:
-                wet = self._high_cut.process_interleaved(mixed)
+                wet = self._apply_track_fx(mixed)
+                wet = self._high_cut.process_interleaved(wet)
                 self._emit_wet_pcm(wet)
             return
 
@@ -1473,6 +1542,7 @@ class PcmAirPlayer(QObject):
                 dry = self._float_pending[:take]
                 self._float_pending = self._float_pending[take:]
                 wet = self._eq.process_interleaved(dry)
+                wet = self._apply_track_fx(wet)
                 wet = self._high_cut.process_interleaved(wet)
                 self._emit_wet_pcm(wet)
 

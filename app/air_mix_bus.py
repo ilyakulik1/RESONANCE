@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
-from PyQt6.QtCore import QIODevice, QObject, pyqtSignal
-from PyQt6.QtMultimedia import QAudioDevice, QAudioFormat, QAudioSink, QMediaDevices
+from PyQt6.QtCore import QIODevice, QObject, QTimer, pyqtSignal
+from PyQt6.QtMultimedia import (
+    QAudio,
+    QAudioDevice,
+    QAudioFormat,
+    QAudioSink,
+    QMediaDevices,
+)
 
 from app.eq_dsp import EqProcessor
 from app.eq_state import EqState
@@ -65,11 +72,15 @@ class AirMixBus(QObject):
         self._device: QAudioDevice = QMediaDevices.defaultAudioOutput()
         self._sink: QAudioSink | None = None
         self._sink_rate: int | None = None
+        self._sink_device_key: bytes | None = None
         self._sample_rate = _FALLBACK_RATE
         self._io = _MixBusIO(self)
         self._byte_pending = bytearray()
         self._lock = threading.Lock()
         self._running = False
+        self._restarting = False
+        self._nudge_at = 0.0
+        self._sink_watched: QAudioSink | None = None
 
         self.master_eq = EqProcessor(channels=_TARGET_CHANNELS, sample_rate=float(_FALLBACK_RATE))
         self._master_eq_state: EqState | None = None
@@ -141,12 +152,21 @@ class AirMixBus(QObject):
 
     # --- lifecycle --------------------------------------------------------
 
-    def _preferred_format(self) -> QAudioFormat:
-        device = (
-            self._device
-            if self._device and not self._device.isNull()
-            else QMediaDevices.defaultAudioOutput()
-        )
+    def _active_device(self) -> QAudioDevice:
+        device = self._device
+        if device is not None and not device.isNull():
+            return device
+        return QMediaDevices.defaultAudioOutput()
+
+    @staticmethod
+    def _device_key(device: QAudioDevice) -> bytes:
+        try:
+            return bytes(device.id().data())
+        except Exception:
+            return b""
+
+    def _preferred_format(self, device: QAudioDevice | None = None) -> QAudioFormat:
+        device = device if device is not None and not device.isNull() else self._active_device()
         fmt = QAudioFormat()
         preferred = device.preferredFormat()
         rate = int(preferred.sampleRate()) if preferred.sampleRate() > 0 else _FALLBACK_RATE
@@ -158,7 +178,9 @@ class AirMixBus(QObject):
         return fmt
 
     def _ensure_sink(self) -> bool:
-        fmt = self._preferred_format()
+        device = self._active_device()
+        device_key = self._device_key(device)
+        fmt = self._preferred_format(device)
         rate = int(fmt.sampleRate())
         rate_changed = rate != self._sample_rate
         self._sample_rate = rate
@@ -169,7 +191,13 @@ class AirMixBus(QObject):
         if rate_changed:
             self.sampleRateChanged.emit(rate)
 
-        if self._sink is not None and self._sink_rate == rate:
+        # Same rate is normal across cards. The sink is bound to the device
+        # it was opened on, so a new choice still needs a new sink.
+        if (
+            self._sink is not None
+            and self._sink_rate == rate
+            and self._sink_device_key == device_key
+        ):
             try:
                 self._sink.stop()
             except Exception:
@@ -177,31 +205,51 @@ class AirMixBus(QObject):
             return True
 
         if self._sink is not None:
+            self._sink_watched = None
             try:
                 self._sink.stop()
             except Exception:
                 pass
             self._sink.deleteLater()
             self._sink = None
+            self._sink_device_key = None
 
-        device = (
-            self._device
-            if self._device and not self._device.isNull()
-            else QMediaDevices.defaultAudioOutput()
-        )
         self._sink = QAudioSink(device, fmt, self)
         self._sink_rate = rate
+        self._sink_device_key = device_key
         self._sink.setBufferSize(max(8192, self._sample_rate * _TARGET_CHANNELS * 2 // 8))
         self._sink.setVolume(0.0 if self._muted else 1.0)
         return True
 
-    def start(self) -> None:
-        self._ensure_sink()
-        self._byte_pending.clear()
-        if self._sink is None:
+    def _watch_sink(self) -> None:
+        sink = self._sink
+        if sink is None or sink is self._sink_watched:
             return
-        self._sink.start(self._io)
-        self._running = True
+        self._sink_watched = sink
+        try:
+            sink.stateChanged.connect(self._on_sink_state)
+        except Exception:
+            self._sink_watched = None
+
+    def _on_sink_state(self, state) -> None:
+        if self._restarting or not self._running:
+            return
+        if state in (QAudio.State.SuspendedState, QAudio.State.StoppedState):
+            QTimer.singleShot(0, self.nudge)
+
+    def start(self) -> None:
+        self._restarting = True
+        try:
+            self._ensure_sink()
+            self._byte_pending.clear()
+            if self._sink is None:
+                self._running = False
+                return
+            self._watch_sink()
+            self._running = True
+            self._sink.start(self._io)
+        finally:
+            self._restarting = False
 
     def stop(self) -> None:
         self._running = False
@@ -213,6 +261,7 @@ class AirMixBus(QObject):
 
     def destroy(self) -> None:
         self.stop()
+        self._sink_watched = None
         if self._sink is not None:
             self._sink.deleteLater()
             self._sink = None
@@ -220,6 +269,41 @@ class AirMixBus(QObject):
     def ensure_running(self) -> None:
         """Keep the sink alive while any source may play (always-on mix bus)."""
         if not self._running or self._sink is None:
+            self.start()
+
+    def nudge(self) -> None:
+        """Bring the sink back if CoreAudio suspended it while the app was inactive."""
+        if not self._running or self._restarting:
+            return
+        sink = self._sink
+        if sink is None:
+            self.start()
+            return
+        try:
+            state = sink.state()
+        except Exception:
+            state = None
+        if state == QAudio.State.ActiveState:
+            return
+        now = time.monotonic()
+        if now - self._nudge_at < 0.2:
+            return
+        self._nudge_at = now
+        failed = False
+        self._restarting = True
+        try:
+            if state == QAudio.State.SuspendedState:
+                sink.resume()
+                if sink.state() != QAudio.State.ActiveState:
+                    sink.start(self._io)
+            else:
+                sink.start(self._io)
+        except Exception:
+            failed = True
+        finally:
+            self._restarting = False
+        if failed:
+            self._running = False
             self.start()
 
     def _bytes_available(self) -> int:

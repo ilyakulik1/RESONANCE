@@ -459,7 +459,7 @@ class MainWindowUi:
         window.btn_space.setStyleSheet(f"padding: 0 {accent_pad_x}px;")
         window.btn_space.clicked.connect(window.handle_space)
 
-        window.btn_escape = QPushButton("ESC")
+        window.btn_escape = QPushButton("STOP")
         window.btn_escape.setObjectName("segmentButton")
         window.btn_escape.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         window.btn_escape.setAutoDefault(False)

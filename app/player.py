@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from app.air_mix_bus import AirMixBus, MixBusChannel
+from app.playback_keepawake import PlaybackKeepAwake
 from app.audio_devices import (
     NO_OUTPUT_DEVICE_ID,
     combo_selected_device_id,
@@ -59,6 +60,7 @@ from app.eq_dsp import (
     high_cut_q_preset_label,
 )
 from app.eq_state import EqState
+from app.fx_dsp import TrackFxState
 from app.midi import (
     FADE_MODE_TAKE_TARGETS,
     MidiHub,
@@ -70,6 +72,8 @@ from app.midi import (
     TARGET_MASTER_VOLUME,
     TARGET_MIXER_FADER_MASTER,
     TARGET_ON_AIR,
+    TARGET_PDF_CUE_NEXT,
+    TARGET_PDF_CUE_PREV,
     TARGET_STOP,
     is_mixer_fader_target,
     midi_available,
@@ -148,6 +152,7 @@ from app.widgets.audio_waveform import AudioWaveform, TimelineState
 
 from app.widgets.master_eq_window import MasterEqWindow
 from app.widgets.pdf_script_window import PdfScriptView, PdfScriptWindow
+from app.widgets.track_eq_fx_window import TrackEqFxWindow
 from app.widgets.playlist_item_delegate import PlaylistItemDelegate
 from app.widgets.playlist_widget import PlaylistWidget
 from app.widgets.stem_fader import clamp_stem_gain_db
@@ -241,6 +246,11 @@ class AudioPlayer(QMainWindow):
         # Master gain stays 1.0 on the bus — program level uses deck volumes
         # (same as pre-mixer) so timeline/crossfade math stays unchanged.
         self._mix_bus.set_master_gain(1.0)
+        self._keep_awake = PlaybackKeepAwake()
+        self._audio_hold: dict | None = None
+        self._audio_keep_timer = QTimer(self)
+        self._audio_keep_timer.setInterval(400)
+        self._audio_keep_timer.timeout.connect(self._keep_audio_alive)
         self.config_path = get_config_path("config.json")
         self._recent_projects: list[str] = []
         self.project = ProjectManager(_peek_saved_project_root())
@@ -257,6 +267,8 @@ class AudioPlayer(QMainWindow):
         self._stable_window_size = None
         self._track_timeline_state: dict[str, TimelineState] = {}
         self._track_eq_state: dict[str, dict] = {}
+        self._track_fx_state: dict[str, dict] = {}
+        self._track_eq_fx_window: TrackEqFxWindow | None = None
         self._track_lufs: dict[str, float] = {}
         self._track_stem_state: dict[str, TrackStemState] = {}
         self._track_note_labels: list[str] = merge_note_catalog(None)
@@ -747,6 +759,7 @@ class AudioPlayer(QMainWindow):
         if panel is not None:
             panel.set_channel_name(channel_id, cleaned)
         self._refresh_aux_playlist_overlays(relayout=False)
+        self._refresh_script_marks()
         self.save_config()
 
     def _set_mixer_channel_fader(self, channel_id: str, fader_db: float) -> None:
@@ -803,6 +816,7 @@ class AudioPlayer(QMainWindow):
             player.set_eq_state(EqState.from_dict(eq_dict))
         else:
             player.set_eq_state(EqState())
+        player.set_fx_state(self._fx_state_for_key(key))
         stem_state = self._track_stem_state.get(key) if key else None
         if stem_state is None or not stem_state.files_ok():
             player.clear_stem_mix()
@@ -1310,6 +1324,7 @@ class AudioPlayer(QMainWindow):
         self._apply_aux_timeline_volume(channel_id)
 
         def _on_aux_state(state, *, cid=channel_id):
+            self._update_playback_keep_awake()
             if state == QMediaPlayer.PlaybackState.StoppedState:
                 self._clear_aux_channel_overlay(cid)
 
@@ -1602,6 +1617,11 @@ class AudioPlayer(QMainWindow):
             if playlist.state() == QAbstractItemView.State.EditingState:
                 return True
         return False
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._on_playback_occlusion()
 
     def eventFilter(self, watched, event):
         if getattr(self, "_routing_playlist_nav_key", False):
@@ -2313,8 +2333,11 @@ class AudioPlayer(QMainWindow):
         )
         view.sheetChanged.connect(self._on_script_sheet_changed)
         view.trackFocusRequested.connect(self._focus_script_track)
+        view.cueInspectRequested.connect(self.open_track_eq_fx)
+        view.cueStepRequested.connect(self.step_pdf_cue)
         view.followSelectionChanged.connect(self._on_script_follow_toggled)
         view.spaceStepChanged.connect(self._on_script_space_step_toggled)
+        self._bind_script_midi_buttons(view)
         view.set_follow_selection(self._script_follow_selection)
         view.set_space_step(self._script_space_step)
         view.set_state(self._script_sheet)
@@ -2329,6 +2352,7 @@ class AudioPlayer(QMainWindow):
     def _ensure_script_window(self) -> PdfScriptWindow:
         if self._script_window is None:
             self._script_window = PdfScriptWindow(self)
+            self._script_window.attach_decks(self)
             self._wire_script_view(self._script_window.view)
         return self._script_window
 
@@ -2382,12 +2406,15 @@ class AudioPlayer(QMainWindow):
                 if get_item_track_id(item) != wanted:
                     continue
                 channel_id = get_item_audio_channel_id(item)
+                resolved = self._resolve_target_channel_id(item)
+                channel_info = self._channel_info(resolved)
                 return {
                     "label": item.text().strip() or "Untitled",
                     "color": get_item_color(item) or "",
                     "playlist": int(playlist.playlist_num),
                     "empty": is_item_placeholder(item),
                     "sample": bool(channel_id) and self._is_sample_channel(channel_id),
+                    "channel": str((channel_info or {}).get("name") or "Main"),
                 }
         return None
 
@@ -2473,6 +2500,44 @@ class AudioPlayer(QMainWindow):
         for view in self._script_views():
             view.set_space_step(enabled)
         self.save_config()
+
+    def _pdf_nav_view(self) -> PdfScriptView | None:
+        window = getattr(self, "_script_window", None)
+        panel = getattr(self, "_script_panel", None)
+        if window is not None and window.isVisible() and window.isActiveWindow():
+            return window.view
+        if panel is not None and panel.isVisible() and panel.window().isActiveWindow():
+            return panel
+        if window is not None and window.isVisible():
+            return window.view
+        return panel
+
+    def step_pdf_cue(self, direction: int) -> None:
+        """Select the next or previous PDF mark and load it in Preview."""
+        view = self._pdf_nav_view()
+        if view is None:
+            return
+        cues = view.ordered_cues()
+        if not cues:
+            return
+        current = view.current_cue()
+        if current is None:
+            target = cues[0] if int(direction) >= 0 else cues[-1]
+        else:
+            index = next((i for i, cue in enumerate(cues) if cue.id == current.id), None)
+            if index is None:
+                target = cues[0] if int(direction) >= 0 else cues[-1]
+            else:
+                step = 1 if int(direction) >= 0 else -1
+                index = max(0, min(len(cues) - 1, index + step))
+                target = cues[index]
+        self._script_reveal_suppressed = True
+        try:
+            self._focus_script_track(target.track_id)
+        finally:
+            self._script_reveal_suppressed = False
+        for script in self._script_views():
+            script.reveal_cue(target.id)
 
     def _script_step_view(self) -> PdfScriptView | None:
         window = getattr(self, "_script_window", None)
@@ -2645,6 +2710,9 @@ class AudioPlayer(QMainWindow):
         if track_id not in self._track_eq_state and abs_path and abs_path in self._track_eq_state:
             self._track_eq_state[track_id] = copy.deepcopy(self._track_eq_state[abs_path])
 
+        if track_id not in self._track_fx_state and abs_path and abs_path in self._track_fx_state:
+            self._track_fx_state[track_id] = copy.deepcopy(self._track_fx_state[abs_path])
+
         if track_id not in self._track_stem_state and abs_path:
             cloned_stem = self._clone_stem_state(self._track_stem_state.get(abs_path))
             if cloned_stem is None:
@@ -2668,6 +2736,8 @@ class AudioPlayer(QMainWindow):
                 self._track_timeline_state[dst_key] = cloned
         if src_key in self._track_eq_state:
             self._track_eq_state[dst_key] = copy.deepcopy(self._track_eq_state[src_key])
+        if src_key in self._track_fx_state:
+            self._track_fx_state[dst_key] = copy.deepcopy(self._track_fx_state[src_key])
         cloned_stem = self._clone_stem_state(self._track_stem_state.get(src_key))
         if cloned_stem is None:
             path = get_item_file_path(src_item)
@@ -2735,6 +2805,8 @@ class AudioPlayer(QMainWindow):
             snapshot["timeline"] = self._timeline_state_to_dict(self._track_timeline_state[key])
         if key and key in self._track_eq_state:
             snapshot["eq"] = copy.deepcopy(self._track_eq_state[key])
+        if key and key in self._track_fx_state:
+            snapshot["fx"] = copy.deepcopy(self._track_fx_state[key])
         if key and key in self._track_stem_state:
             snapshot["stem_state"] = copy.deepcopy(self._track_stem_state[key].to_dict())
         path = get_item_file_path(item)
@@ -2763,6 +2835,9 @@ class AudioPlayer(QMainWindow):
         eq = snapshot.get("eq")
         if key and isinstance(eq, dict):
             self._track_eq_state[key] = copy.deepcopy(eq)
+        fx = snapshot.get("fx")
+        if key and isinstance(fx, dict):
+            self._track_fx_state[key] = copy.deepcopy(fx)
         stem_data = snapshot.get("stem_state")
         if key and isinstance(stem_data, dict):
             stem_state = TrackStemState.from_dict(stem_data)
@@ -2868,6 +2943,206 @@ class AudioPlayer(QMainWindow):
         data = self._track_eq_state.get(key)
         return EqState.from_dict(data) if isinstance(data, dict) else EqState()
 
+    def _fx_state_for_key(self, key: str | None) -> TrackFxState:
+        data = self._track_fx_state.get(key) if key else None
+        return TrackFxState.from_dict(data)
+
+    def _fx_state_for_path(self, file_path: str | None) -> TrackFxState:
+        key = self._settings_key(item=self.current_playing_item, file_path=file_path)
+        return self._fx_state_for_key(key)
+
+    def _eq_state_for_settings_key(self, key: str | None) -> EqState:
+        data = self._track_eq_state.get(key) if key else None
+        return EqState.from_dict(data) if isinstance(data, dict) else EqState()
+
+    def _store_fx_state(self, key: str, state: TrackFxState) -> None:
+        if not key:
+            return
+        default = TrackFxState()
+        if state == default:
+            self._track_fx_state.pop(key, None)
+        else:
+            self._track_fx_state[key] = state.to_dict()
+        self._project_dirty = True
+
+    def _iter_live_dsp_targets(self):
+        for idx, player in enumerate(getattr(self, "_players", []) or []):
+            try:
+                path = player.source().toLocalFile()
+            except Exception:
+                continue
+            if not path:
+                continue
+            item = None
+            if idx == self._active_player_idx or (
+                self._crossfade_active and idx == getattr(self, "_crossfade_incoming_idx", None)
+            ):
+                item = self.current_playing_item
+            yield player, path, item
+        for channel_id, meta in getattr(self, "_aux_channel_meta", {}).items():
+            player = self._aux_players.get(channel_id)
+            if player is None:
+                continue
+            yield player, str(meta.get("path") or ""), meta.get("item")
+
+    def _player_matches_settings_key(self, key: str, path: str, item) -> bool:
+        if not key:
+            return False
+        src_key = self._settings_key(item=item, file_path=path or None)
+        if src_key == key:
+            return True
+        if path and not is_track_instance_id(key):
+            try:
+                return os.path.abspath(path) == os.path.abspath(key)
+            except OSError:
+                return path == key
+        return False
+
+    def _push_eq_to_key(self, key: str, state: EqState) -> None:
+        for player, path, item in self._iter_live_dsp_targets():
+            if self._player_matches_settings_key(key, path, item):
+                player.set_eq_state(state)
+
+    def _push_fx_to_key(self, key: str, state: TrackFxState) -> None:
+        for player, path, item in self._iter_live_dsp_targets():
+            if self._player_matches_settings_key(key, path, item):
+                player.set_fx_state(state)
+
+    def _ensure_track_eq_fx_window(self) -> TrackEqFxWindow:
+        window = getattr(self, "_track_eq_fx_window", None)
+        if window is None:
+            window = TrackEqFxWindow(self)
+            window.eqEdited.connect(self._on_track_eq_fx_eq_edited)
+            window.fxEdited.connect(self._on_track_eq_fx_fx_edited)
+            self._track_eq_fx_window = window
+        return window
+
+    def open_track_eq_fx(self, track_id: str, anchor: QPoint | None = None) -> None:
+        _playlist, item = self._find_track_item(track_id)
+        if item is None:
+            return
+        key = self._adopt_item_settings(item)
+        if not key:
+            return
+        window = self._ensure_track_eq_fx_window()
+        window.bind_track(
+            key,
+            item.text(),
+            self._eq_state_for_settings_key(key),
+            self._fx_state_for_key(key),
+        )
+        self._present_track_eq_fx_window(window, anchor)
+
+    def _present_track_eq_fx_window(
+        self, window: TrackEqFxWindow, anchor: QPoint | None = None
+    ) -> None:
+        if not window.isVisible():
+            window.resize(560, 340)
+        width = window.width()
+        height = window.height()
+        screen = QApplication.screenAt(anchor) if anchor is not None else None
+        if screen is None:
+            screen = window.screen() or self.screen()
+        avail = screen.availableGeometry() if screen is not None else self.geometry()
+        gap = 10
+        if anchor is not None:
+            x = anchor.x() + gap
+            y = anchor.y() - 8
+            if x + width > avail.right() - 8:
+                x = anchor.x() - width - gap
+        else:
+            host = self
+            script = getattr(self, "_script_window", None)
+            if script is not None and script.isVisible():
+                host = script
+            frame = host.frameGeometry()
+            x = frame.left() + 24
+            y = frame.top() + 48
+        x = max(avail.left() + 8, min(int(x), avail.right() - width - 8))
+        y = max(avail.top() + 8, min(int(y), avail.bottom() - height - 8))
+        window.move(x, y)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _on_track_eq_fx_eq_edited(self) -> None:
+        window = getattr(self, "_track_eq_fx_window", None)
+        if window is None:
+            return
+        key = window.track_key()
+        if not key:
+            return
+        state = window.eq_state()
+        data = state.to_dict()
+        if not data.get("bands") and not data.get("bypass"):
+            self._track_eq_state.pop(key, None)
+        else:
+            self._track_eq_state[key] = data
+        same = key == self._eq_bound_path
+        stems = bool(
+            same
+            and hasattr(self, "file_properties_panel")
+            and self.file_properties_panel.stems_enabled()
+        )
+        if same and not stems and hasattr(self, "file_properties_panel"):
+            self._eq_loading = True
+            try:
+                self.file_properties_panel.set_eq_state(EqState.from_dict(data))
+            finally:
+                self._eq_loading = False
+            self._apply_live_eq_to_air()
+        else:
+            self._push_eq_to_key(key, state)
+        self._project_dirty = True
+        self._schedule_eq_save()
+
+    def _on_track_eq_fx_fx_edited(self) -> None:
+        window = getattr(self, "_track_eq_fx_window", None)
+        if window is None:
+            return
+        key = window.track_key()
+        if not key:
+            return
+        state = window.fx_state()
+        self._store_fx_state(key, state)
+        self._push_fx_to_key(key, state)
+        self._schedule_eq_save()
+
+    def _schedule_eq_save(self) -> None:
+        if not hasattr(self, "_eq_save_timer"):
+            self._eq_save_timer = QTimer(self)
+            self._eq_save_timer.setSingleShot(True)
+            self._eq_save_timer.timeout.connect(self._persist_eq_changes)
+        self._eq_save_timer.start(400)
+
+    def _sync_open_eq_fx_window(self) -> None:
+        window = getattr(self, "_track_eq_fx_window", None)
+        if window is None or not window.isVisible():
+            return
+        if window.track_key() != self._eq_bound_path:
+            return
+        if not hasattr(self, "file_properties_panel"):
+            return
+        if self.file_properties_panel.stems_enabled():
+            return
+        window.set_eq_quiet(self.file_properties_panel.eq_state())
+
+    def _reload_open_track_eq_fx(self) -> None:
+        window = getattr(self, "_track_eq_fx_window", None)
+        if window is None or not window.isVisible():
+            return
+        key = window.track_key()
+        if not key:
+            return
+        _playlist, item = self._find_track_item(key)
+        title = item.text() if item is not None else window.windowTitle()
+        window.bind_track(
+            key,
+            title,
+            self._eq_state_for_settings_key(key),
+            self._fx_state_for_key(key),
+        )
+
     def _stem_state_for_path(self, file_path: str | None) -> TrackStemState | None:
         key = self._settings_key(item=self.current_playing_item, file_path=file_path)
         if not key:
@@ -2900,6 +3175,7 @@ class AudioPlayer(QMainWindow):
             player.setSource(QUrl())
             return
         player.set_eq_state(self._eq_state_for_path(file_path))
+        player.set_fx_state(self._fx_state_for_path(file_path))
         # Stem mix must be configured before setSource. LoadedMedia starts
         # playback synchronously; leftover stem paths would play the previous
         # track for a buffer or two.
@@ -3095,6 +3371,7 @@ class AudioPlayer(QMainWindow):
         self._save_eq_for_bound_path()
         # Live DSP first — must be immediate, not debounced.
         self._apply_live_eq_to_air()
+        self._sync_open_eq_fx_window()
         if not hasattr(self, "_eq_save_timer"):
             self._eq_save_timer = QTimer(self)
             self._eq_save_timer.setSingleShot(True)
@@ -4134,6 +4411,7 @@ class AudioPlayer(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.focusChanged.connect(self._on_app_focus_changed)
+            app.applicationStateChanged.connect(self._on_playback_occlusion)
         for idx, media_player in enumerate(self._players):
             media_player.positionChanged.connect(
                 lambda position, player_idx=idx: self._on_player_position_changed(player_idx, position)
@@ -4235,6 +4513,7 @@ class AudioPlayer(QMainWindow):
             # Reused deck: still refresh EQ/stems for the incoming path.
             incoming = self._players[incoming_idx]
             incoming.set_eq_state(self._eq_state_for_path(file_path))
+            incoming.set_fx_state(self._fx_state_for_path(file_path))
             self._apply_stems_to_player(incoming, file_path)
 
         # Fade from the level already on air (may be mid track-fade).
@@ -4902,6 +5181,9 @@ class AudioPlayer(QMainWindow):
         self._midi.learnChanged.connect(self._on_midi_learn_changed)
         self._midi.bindingChanged.connect(self._on_midi_binding_changed)
         self._midi.buttonTriggered.connect(self._on_midi_button_triggered)
+        if not hasattr(self, "_midi_extra_buttons"):
+            self._midi_extra_buttons = {}
+            self._midi_button_tips = {}
         self._midi_button_meta = {
             TARGET_ON_AIR: (
                 self.btn_space,
@@ -4940,6 +5222,8 @@ class AudioPlayer(QMainWindow):
                 lambda pos, t=target, b=button: self._show_midi_button_menu(b, t, pos)
             )
             self._refresh_midi_button_ui(target, base_tip)
+        for target, tip in list(getattr(self, "_midi_button_tips", {}).items()):
+            self._refresh_midi_button_ui(target, tip)
         self._midi.start()
 
     def _setup_midi_menu(self) -> None:
@@ -5002,6 +5286,18 @@ class AudioPlayer(QMainWindow):
             clear.triggered.connect(lambda _checked=False, t=target: self._midi_clear_button(t))
             presets.addAction(clear)
             self._midi_button_menu_items.append((target, clear, learn, f"Fade {label}"))
+        marks = menu.addMenu("PDF Marks")
+        for target, label in (
+            (TARGET_PDF_CUE_PREV, "Previous mark"),
+            (TARGET_PDF_CUE_NEXT, "Next mark"),
+        ):
+            learn = QAction(f"Learn {label}", self)
+            learn.triggered.connect(lambda _checked=False, t=target: self._midi_learn_button(t))
+            marks.addAction(learn)
+            clear = QAction(f"Clear {label} mapping", self)
+            clear.triggered.connect(lambda _checked=False, t=target: self._midi_clear_button(t))
+            marks.addAction(clear)
+            self._midi_button_menu_items.append((target, clear, learn, label))
         menu.addSeparator()
         refresh = QAction("Refresh MIDI inputs", self)
         refresh.triggered.connect(self._midi_refresh_inputs)
@@ -5093,29 +5389,69 @@ class AudioPlayer(QMainWindow):
         menu.exec(button.mapToGlobal(pos))
 
     def _refresh_midi_button_ui(self, target: str, base_tooltip: str) -> None:
+        buttons: list = []
         meta = getattr(self, "_midi_button_meta", {}).get(target)
-        if meta is None:
-            return
-        button, _base = meta
-        if button is None:
+        if meta is not None and meta[0] is not None:
+            buttons.append(meta[0])
+        for button in getattr(self, "_midi_extra_buttons", {}).get(target, []):
+            if button is not None and button not in buttons:
+                buttons.append(button)
+        if not buttons:
             return
         binding = self._midi.binding_for(target) if hasattr(self, "_midi") else None
         learning = hasattr(self, "_midi") and self._midi.learn_target == target
-        button.setProperty("midiLearn", learning)
-        style = button.style()
-        style.unpolish(button)
-        style.polish(button)
         if learning:
             tip = f"{base_tooltip} · нажмите MIDI-кнопку (Note) или CC"
         elif binding is not None:
             tip = f"{base_tooltip} · MIDI {binding.label()} · right-click to reassign"
         else:
             tip = f"{base_tooltip} · right-click for MIDI Learn"
-        button.setToolTip(tip)
+        for button in buttons:
+            button.setProperty("midiLearn", learning)
+            style = button.style()
+            style.unpolish(button)
+            style.polish(button)
+            button.setToolTip(tip)
 
     def _refresh_all_midi_button_ui(self) -> None:
+        seen: set[str] = set()
         for target, (_, base_tip) in getattr(self, "_midi_button_meta", {}).items():
+            seen.add(target)
             self._refresh_midi_button_ui(target, base_tip)
+        for target, tip in getattr(self, "_midi_button_tips", {}).items():
+            if target not in seen:
+                self._refresh_midi_button_ui(target, tip)
+
+    def _bind_script_midi_buttons(self, view: PdfScriptView) -> None:
+        if not hasattr(self, "_midi_extra_buttons"):
+            self._midi_extra_buttons = {}
+            self._midi_button_tips = {}
+        prev_btn, next_btn = view.cue_step_buttons()
+        self._bind_midi_target_button(
+            prev_btn,
+            TARGET_PDF_CUE_PREV,
+            "Previous PDF mark. Loads that track in Preview.",
+        )
+        self._bind_midi_target_button(
+            next_btn,
+            TARGET_PDF_CUE_NEXT,
+            "Next PDF mark. Loads that track in Preview.",
+        )
+
+    def _bind_midi_target_button(self, button, target: str, tip: str) -> None:
+        if button is None:
+            return
+        extras = self._midi_extra_buttons.setdefault(target, [])
+        if button in extras:
+            return
+        extras.append(button)
+        self._midi_button_tips[target] = tip
+        button.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        button.customContextMenuRequested.connect(
+            lambda pos, t=target, b=button: self._show_midi_button_menu(b, t, pos)
+        )
+        if hasattr(self, "_midi"):
+            self._refresh_midi_button_ui(target, tip)
 
     def _midi_refresh_inputs(self) -> None:
         if hasattr(self, "_midi"):
@@ -5140,6 +5476,8 @@ class AudioPlayer(QMainWindow):
         if target in getattr(self, "_midi_button_meta", {}):
             _, base_tip = self._midi_button_meta[target]
             self._refresh_midi_button_ui(target, base_tip)
+        elif target in getattr(self, "_midi_button_tips", {}):
+            self._refresh_midi_button_ui(target, self._midi_button_tips[target])
         self.save_config()
 
     def _on_midi_button_triggered(self, target: str) -> None:
@@ -5153,6 +5491,10 @@ class AudioPlayer(QMainWindow):
             self.step_fade_preset(-1)
         elif target == TARGET_FADE_PRESET_NEXT:
             self.step_fade_preset(1)
+        elif target == TARGET_PDF_CUE_PREV:
+            self.step_pdf_cue(-1)
+        elif target == TARGET_PDF_CUE_NEXT:
+            self.step_pdf_cue(1)
 
     def _on_midi_cc(self, channel: int, cc: int, value: int) -> None:
         if not hasattr(self, "_midi"):
@@ -5484,6 +5826,7 @@ class AudioPlayer(QMainWindow):
                 for key, value in self._track_timeline_state.items()
             },
             "track_eq": copy.deepcopy(self._track_eq_state),
+            "track_fx": copy.deepcopy(self._track_fx_state),
             "track_lufs": {
                 key: float(value) for key, value in self._track_lufs.items()
             },
@@ -5531,6 +5874,11 @@ class AudioPlayer(QMainWindow):
                 if isinstance(data, dict)
             }
             self._track_eq_state = copy.deepcopy(snap.get("track_eq") or {})
+            self._track_fx_state = {
+                str(key): dict(value)
+                for key, value in (snap.get("track_fx") or {}).items()
+                if isinstance(value, dict)
+            }
             self._track_lufs = {
                 key: float(value)
                 for key, value in (snap.get("track_lufs") or {}).items()
@@ -5580,6 +5928,7 @@ class AudioPlayer(QMainWindow):
             if not self.project.is_untitled():
                 self.save_project()
             self.save_config()
+            self._reload_open_track_eq_fx()
         finally:
             history.locked = False
 
@@ -5691,6 +6040,7 @@ class AudioPlayer(QMainWindow):
             return
         self._track_timeline_state.pop(track_id, None)
         self._track_eq_state.pop(track_id, None)
+        self._track_fx_state.pop(track_id, None)
         self._track_stem_state.pop(track_id, None)
 
     def remove_audio_from_tracks(self, playlist: PlaylistWidget, targets) -> None:
@@ -6065,6 +6415,8 @@ class AudioPlayer(QMainWindow):
             self._track_timeline_state[new_abs] = self._track_timeline_state.pop(old_abs)
         if old_abs in self._track_eq_state:
             self._track_eq_state[new_abs] = self._track_eq_state.pop(old_abs)
+        if old_abs in self._track_fx_state:
+            self._track_fx_state[new_abs] = self._track_fx_state.pop(old_abs)
         if old_abs in self._track_lufs:
             self._track_lufs[new_abs] = self._track_lufs.pop(old_abs)
         if old_abs in self._track_stem_state:
@@ -6093,6 +6445,8 @@ class AudioPlayer(QMainWindow):
             self._track_timeline_state[new_abs] = self._track_timeline_state[old_abs]
         if old_abs in self._track_eq_state and new_abs not in self._track_eq_state:
             self._track_eq_state[new_abs] = dict(self._track_eq_state[old_abs])
+        if old_abs in self._track_fx_state and new_abs not in self._track_fx_state:
+            self._track_fx_state[new_abs] = dict(self._track_fx_state[old_abs])
         if old_abs in self._track_lufs and new_abs not in self._track_lufs:
             self._track_lufs[new_abs] = float(self._track_lufs[old_abs])
         if old_abs in self._track_stem_state and new_abs not in self._track_stem_state:
@@ -6223,6 +6577,7 @@ class AudioPlayer(QMainWindow):
                 for path, state in self._track_timeline_state.items()
             },
             track_eq=dict(self._track_eq_state),
+            track_fx=dict(self._track_fx_state),
             track_lufs=dict(self._track_lufs),
             track_stems={
                 path: state.to_dict()
@@ -6543,6 +6898,11 @@ class AudioPlayer(QMainWindow):
             for path, data in state.track_eq.items()
             if isinstance(data, dict)
         }
+        self._track_fx_state = {
+            path: dict(data)
+            for path, data in getattr(state, "track_fx", {}).items()
+            if isinstance(data, dict)
+        }
         self._track_lufs = {
             path: float(value)
             for path, value in getattr(state, "track_lufs", {}).items()
@@ -6599,6 +6959,7 @@ class AudioPlayer(QMainWindow):
         self._script_sheet = copy.deepcopy(state.script) if isinstance(state.script, dict) else None
         for view in self._script_views():
             view.set_state(self._script_sheet)
+        self._reload_open_track_eq_fx()
 
     def _mark_playlist_stems_badges(self) -> None:
         """Ensure playlist items show the stems badge when stem files exist."""
@@ -6898,6 +7259,17 @@ class AudioPlayer(QMainWindow):
                     for key, value in track_eq.items():
                         if isinstance(value, dict) and key:
                             self._track_eq_state[os.path.abspath(str(key))] = dict(value)
+                track_fx = config.get("track_fx")
+                if isinstance(track_fx, dict):
+                    for key, value in track_fx.items():
+                        if not isinstance(value, dict) or not key:
+                            continue
+                        store_key = (
+                            str(key)
+                            if is_track_instance_id(str(key))
+                            else os.path.abspath(str(key))
+                        )
+                        self._track_fx_state[store_key] = dict(value)
                 track_lufs = config.get("track_lufs")
                 if isinstance(track_lufs, dict):
                     for key, value in track_lufs.items():
@@ -6987,6 +7359,7 @@ class AudioPlayer(QMainWindow):
             "note_labels": list(self._track_note_labels),
             "properties_collapsed": self._properties_collapsed,
             "track_eq": dict(self._track_eq_state),
+            "track_fx": dict(self._track_fx_state),
             "track_lufs": dict(self._track_lufs),
             "track_stems": {
                 path: state.to_dict()
@@ -7516,12 +7889,14 @@ class AudioPlayer(QMainWindow):
         self._update_preview_time_display()
 
     def preview_pause(self) -> None:
+        self._disarm_preview_hold()
         self._preview_volume_fader.cancel()
         self._set_preview_output_volume(self._preview_playback_volume)
         self._preview_player.pause()
         self._update_preview_time_display()
 
     def preview_stop(self) -> None:
+        self._disarm_preview_hold()
         self._preview_volume_fader.cancel()
         self._preview_range_end_latched = False
         self._preview_fade_out_started = False
@@ -7605,6 +7980,7 @@ class AudioPlayer(QMainWindow):
         self._browser_pending_start_ms = None
         self._browser_seek_target_ms = None
         self._browser_playback_token += 1
+        self._disarm_browser_hold()
         self._browser_player.stop()
         self._browser_player.setSource(QUrl())
         self.browser_waveform.set_waveform([])
@@ -7614,6 +7990,7 @@ class AudioPlayer(QMainWindow):
         self._update_browser_time_display()
 
     def _clear_preview_playback(self) -> None:
+        self._disarm_preview_hold()
         self._preview_volume_fader.cancel()
         self._preview_pending_playback_start = False
         self._preview_pending_start_ms = None
@@ -7769,6 +8146,7 @@ class AudioPlayer(QMainWindow):
             self._set_preview_output_volume(self._preview_playback_volume)
 
         if switching:
+            self._disarm_preview_hold()
             self._preview_player.stop()
         begin_preview()
 
@@ -7804,6 +8182,7 @@ class AudioPlayer(QMainWindow):
         self._update_preview_time_display()
 
     def _stop_preview_for_air(self) -> None:
+        self._disarm_preview_hold()
         self._preview_volume_fader.cancel()
         self._preview_range_end_latched = False
         self._preview_fade_out_started = False
@@ -7874,6 +8253,30 @@ class AudioPlayer(QMainWindow):
                 else:
                     self._set_preview_output_volume(self._preview_playback_volume)
             self._update_preview_time_display()
+
+    def scrub_release_preview(self, position: int) -> None:
+        """Seek preview to the compact-deck playhead and start playback."""
+        position = max(0, int(position))
+        self.preview_waveform.set_position(position)
+        duration = self._preview_player.duration()
+        if duration <= 0 or self._preview_player.source().isEmpty():
+            self.preview_play()
+            if self._preview_pending_playback_start:
+                self._preview_pending_start_ms = position
+                self.preview_waveform.set_position(position)
+            return
+        start_ms = self._preview_range_start_ms()
+        end_ms = self._preview_range_end_ms()
+        position = max(start_ms, min(position, end_ms if end_ms > 0 else duration))
+        self._preview_range_end_latched = False
+        self._preview_fade_out_started = False
+        self._preview_seek_target_ms = position if position > 0 else None
+        self._preview_player.setPosition(position)
+        self.preview_waveform.set_position(position)
+        if self._preview_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            self._preview_player.play()
+        self._apply_preview_fade_in()
+        self._update_preview_time_display()
 
     def reset_preview_waveform_zoom(self) -> None:
         self.preview_waveform.reset_view()
@@ -8065,6 +8468,7 @@ class AudioPlayer(QMainWindow):
             return
         self._preview_handling_range_end = True
         try:
+            self._disarm_preview_hold()
             self._preview_volume_fader.cancel()
             self._preview_player.pause()
             self._preview_player.setPosition(self._preview_range_end_ms())
@@ -8136,6 +8540,7 @@ class AudioPlayer(QMainWindow):
             self._preview_fade_out_started = False
 
     def _on_preview_playback_state_changed(self, state) -> None:
+        self._update_playback_keep_awake()
         if state == QMediaPlayer.PlaybackState.PlayingState:
             if self._preview_volume_fader.is_active:
                 self._apply_preview_output_volume(self._preview_volume_fader.current_volume)
@@ -8225,10 +8630,12 @@ class AudioPlayer(QMainWindow):
         self._update_browser_time_display()
 
     def browser_pause(self) -> None:
+        self._disarm_browser_hold()
         self._browser_player.pause()
         self._update_browser_time_display()
 
     def browser_stop(self) -> None:
+        self._disarm_browser_hold()
         self._browser_player.stop()
         self.browser_waveform.set_position(0)
         self._apply_browser_output_volume(self._browser_playback_volume)
@@ -8405,6 +8812,7 @@ class AudioPlayer(QMainWindow):
             self._update_browser_time_display()
 
     def _on_browser_playback_state_changed(self, state) -> None:
+        self._update_playback_keep_awake()
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self._apply_browser_output_volume(self._browser_playback_volume)
 
@@ -9346,6 +9754,106 @@ class AudioPlayer(QMainWindow):
         if self.player.source().isValid():
             self._resume_with_fade()
 
+    def _disarm_preview_hold(self) -> None:
+        hold = getattr(self, "_audio_hold", None)
+        if hold is not None:
+            hold["preview"] = False
+
+    def _disarm_browser_hold(self) -> None:
+        hold = getattr(self, "_audio_hold", None)
+        if hold is not None:
+            hold["browser"] = False
+
+    def _ui_audio_blocked(self) -> bool:
+        app = QApplication.instance()
+        if app is not None and app.applicationState() != Qt.ApplicationState.ApplicationActive:
+            return True
+        if self.windowState() & Qt.WindowState.WindowMinimized:
+            return True
+        script = getattr(self, "_script_window", None)
+        if script is not None and (script.windowState() & Qt.WindowState.WindowMinimized):
+            return True
+        return False
+
+    def _is_media_playing(self, player) -> bool:
+        if player is None:
+            return False
+        try:
+            return player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        except Exception:
+            return False
+
+    def _any_pcm_playing(self) -> bool:
+        for player in getattr(self, "_players", ()):
+            if self._is_media_playing(player):
+                return True
+        for player in getattr(self, "_aux_players", {}).values():
+            if self._is_media_playing(player):
+                return True
+        return False
+
+    def _update_playback_keep_awake(self) -> None:
+        keep = getattr(self, "_keep_awake", None)
+        if keep is None:
+            return
+        playing = (
+            self._any_pcm_playing()
+            or self._is_media_playing(getattr(self, "_preview_player", None))
+            or self._is_media_playing(getattr(self, "_browser_player", None))
+        )
+        keep.set_playing(playing)
+
+    def _nudge_live_audio(self) -> None:
+        if not self._any_pcm_playing():
+            return
+        nudge = getattr(getattr(self, "_mix_bus", None), "nudge", None)
+        if callable(nudge):
+            nudge()
+
+    def _on_playback_occlusion(self, *_args) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        if not hasattr(self, "_audio_keep_timer"):
+            return
+        self._update_playback_keep_awake()
+        if not self._ui_audio_blocked():
+            timer = getattr(self, "_audio_keep_timer", None)
+            if timer is not None:
+                timer.stop()
+            self._audio_hold = None
+            self._nudge_live_audio()
+            return
+        if self._audio_hold is None:
+            self._audio_hold = {
+                "preview": self._is_media_playing(getattr(self, "_preview_player", None)),
+                "browser": self._is_media_playing(getattr(self, "_browser_player", None)),
+            }
+        timer = getattr(self, "_audio_keep_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
+        self._keep_audio_alive()
+
+    def _keep_audio_alive(self) -> None:
+        if getattr(self, "_shutting_down", False):
+            self._audio_keep_timer.stop()
+            return
+        self._update_playback_keep_awake()
+        if not self._ui_audio_blocked():
+            self._audio_keep_timer.stop()
+            self._audio_hold = None
+            self._nudge_live_audio()
+            return
+        self._nudge_live_audio()
+        hold = self._audio_hold
+        if not hold:
+            return
+        preview = getattr(self, "_preview_player", None)
+        browser = getattr(self, "_browser_player", None)
+        if hold.get("preview") and preview is not None and not self._is_media_playing(preview):
+            preview.play()
+        if hold.get("browser") and browser is not None and not self._is_media_playing(browser):
+            browser.play()
+
     def pause(self):
         if self._crossfade_active or self._high_cut_active:
             self._cancel_crossfade()
@@ -9546,6 +10054,32 @@ class AudioPlayer(QMainWindow):
                     self._set_output_volume(self._playback_volume)
             self.update_time_display()
 
+    def scrub_release_air(self, position: int) -> None:
+        """Seek air to the compact-deck playhead and start playback."""
+        if not self.player.source().isValid():
+            return
+        duration = self.player.duration()
+        if duration <= 0:
+            return
+        start_ms = self._range_start_ms()
+        end_ms = self._range_end_ms()
+        position = max(start_ms, min(int(position), end_ms if end_ms > 0 else duration))
+        self._video_duck_fade_active = False
+        self._suppress_range_end = False
+        self._range_end_latched = False
+        self._fade_out_started = False
+        play_at = getattr(self.player, "play_at", None)
+        if callable(play_at):
+            play_at(position)
+        else:
+            self.player.setPosition(position)
+            if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self.player.play()
+        self.waveform.set_position(position)
+        self.update_track_info_playing()
+        self._apply_fade_in()
+        self.update_time_display()
+
     def _should_ignore_range_end(self) -> bool:
         """True while a track takeover / crossfade must not be interrupted by EOF."""
         return bool(
@@ -9735,6 +10269,7 @@ class AudioPlayer(QMainWindow):
             self._sync_mixer_transport()
 
     def _on_player_playback_state_changed(self, player_idx: int, state) -> None:
+        self._update_playback_keep_awake()
         if player_idx != self._active_player_idx:
             return
         if state == QMediaPlayer.PlaybackState.PlayingState:
@@ -9817,6 +10352,8 @@ class AudioPlayer(QMainWindow):
 
     def closeEvent(self, event):
         self._shutting_down = True
+        self._audio_keep_timer.stop()
+        self._keep_awake.set_playing(False)
         self._save_eq_for_bound_path()
         self._cancel_crossfade()
         self._res_waveform_timer.stop()

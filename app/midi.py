@@ -21,6 +21,8 @@ TARGET_FADE_XFADE = "fade_xfade"
 TARGET_FADE_HCUT = "fade_hcut"
 TARGET_FADE_PRESET_PREV = "fade_preset_prev"
 TARGET_FADE_PRESET_NEXT = "fade_preset_next"
+TARGET_PDF_CUE_PREV = "pdf_cue_prev"
+TARGET_PDF_CUE_NEXT = "pdf_cue_next"
 TARGET_MIXER_FADER_MASTER = "mixer_fader_master"
 TARGET_MIXER_FADER_PREFIX = "mixer_fader_"
 
@@ -52,6 +54,8 @@ BUTTON_TARGETS = frozenset(
         TARGET_FADE_HCUT,
         TARGET_FADE_PRESET_PREV,
         TARGET_FADE_PRESET_NEXT,
+        TARGET_PDF_CUE_PREV,
+        TARGET_PDF_CUE_NEXT,
     }
 )
 _LEARN_TIMEOUT_MS = 12000

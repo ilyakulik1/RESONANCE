@@ -6,8 +6,19 @@ import json
 import os
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QImage, QKeyEvent, QPainter, QPalette, QPen
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QHideEvent,
+    QImage,
+    QKeyEvent,
+    QPainter,
+    QPalette,
+    QPen,
+    QShowEvent,
+)
 from PyQt6.QtPdf import QPdfDocument
 from PyQt6.QtWidgets import (
     QApplication,
@@ -37,6 +48,7 @@ from app.script_sheet import (
 )
 from app.ui.file_dialog import pick_open_file
 from app.ui.tokens import get_token
+from app.widgets.pdf_deck_overlay import PdfDeckOverlay
 from app.widgets.playlist_widget import TRACK_MIME
 
 _MARGIN = 16
@@ -110,6 +122,7 @@ class PdfPageCanvas(QWidget):
 
     edited = pyqtSignal()
     trackFocusRequested = pyqtSignal(str)
+    cueInspectRequested = pyqtSignal(str, QPoint)
     pdfDropped = pyqtSignal(str)
     zoomRequested = pyqtSignal(int)
 
@@ -260,34 +273,57 @@ class PdfPageCanvas(QWidget):
                 return cue
         return None
 
-    def _appearance(self, cue: ScriptCue) -> tuple[str, str, bool, bool, bool]:
+    def _appearance(self, cue: ScriptCue) -> tuple[str, str, bool, bool, bool, str]:
         info = self._track_info(cue.track_id) if self._track_info else None
         if isinstance(info, dict):
             label = str(info.get("label") or cue.label or "Untitled").strip() or "Untitled"
             color = str(info.get("color") or cue.color or "")
-            return label, color, False, bool(info.get("empty")), bool(info.get("sample"))
-        return cue.label or "Untitled", cue.color, True, False, False
+            channel = str(info.get("channel") or "").strip()
+            return (
+                label,
+                color,
+                False,
+                bool(info.get("empty")),
+                bool(info.get("sample")),
+                channel,
+            )
+        return cue.label or "Untitled", cue.color, True, False, False, ""
 
-    def _layout(self, cue: ScriptCue, rect: QRectF) -> tuple[QPointF, QRectF, str]:
+    def _layout(
+        self, cue: ScriptCue, rect: QRectF
+    ) -> tuple[QPointF, QRectF, str, QRectF, str]:
         anchor = QPointF(
             rect.left() + cue.x * rect.width(),
             rect.top() + cue.y * rect.height(),
         )
-        label, _color, missing, _empty, _sample = self._appearance(cue)
+        label, _color, missing, _empty, _sample, channel = self._appearance(cue)
         if missing:
             label = f"{label} · not in playlist"
         metrics = QFontMetrics(self._font)
         shown = metrics.elidedText(label, Qt.TextElideMode.ElideRight, 220)
         text_w = metrics.horizontalAdvance(shown)
         width = text_w + 16
+        channel_shown = ""
+        channel_w = 0.0
+        if channel:
+            channel_shown = metrics.elidedText(channel, Qt.TextElideMode.ElideRight, 84)
+            channel_w = metrics.horizontalAdvance(channel_shown) + 12
+        gap = 4.0 if channel_w else 0.0
+        total = width + gap + channel_w
         height = 20.0
         x = anchor.x()
-        if x + width > rect.right() - 6:
-            x = rect.right() - 6 - width
+        if x + total > rect.right() - 6:
+            x = rect.right() - 6 - total
         x = max(rect.left() + 4, x)
         top = anchor.y() - height / 2
         top = max(rect.top() + 2, min(top, rect.bottom() - height - 2))
-        return anchor, QRectF(x, top, width, height), shown
+        chip = QRectF(x, top, width, height)
+        channel_chip = (
+            QRectF(chip.right() + gap, top, channel_w, height)
+            if channel_w
+            else QRectF()
+        )
+        return anchor, chip, shown, channel_chip, channel_shown
 
     def _hit(self, pos: QPointF) -> ScriptCue | None:
         page = self._page_at(pos)
@@ -299,10 +335,12 @@ class PdfPageCanvas(QWidget):
         best: ScriptCue | None = None
         best_dy = 10.0
         for cue in reversed(self._cues_on(page)):
-            anchor, chip, _shown = self._layout(cue, rect)
+            anchor, chip, _shown, channel_chip, _channel = self._layout(cue, rect)
             if chip.adjusted(-3, -3, 3, 3).contains(pos):
                 return cue
-            _label, _color, _missing, _empty, sample = self._appearance(cue)
+            if channel_chip.width() > 0 and channel_chip.adjusted(-3, -3, 3, 3).contains(pos):
+                return cue
+            _label, _color, _missing, _empty, sample, _channel_name = self._appearance(cue)
             if sample:
                 continue
             if pos.x() < rect.left() or pos.x() > rect.right():
@@ -402,8 +440,8 @@ class PdfPageCanvas(QWidget):
     def _paint_cue(self, painter: QPainter, cue: ScriptCue, rect: QRectF) -> None:
         if rect.width() <= 1:
             return
-        anchor, chip, shown = self._layout(cue, rect)
-        _label, color_hex, missing, empty, sample = self._appearance(cue)
+        anchor, chip, shown, channel_chip, channel_shown = self._layout(cue, rect)
+        _label, color_hex, missing, empty, sample, _channel = self._appearance(cue)
         accent = QColor(color_hex) if color_hex.startswith("#") else QColor(
             get_token("colors.accent", "#3ec4d0")
         )
@@ -430,6 +468,7 @@ class PdfPageCanvas(QWidget):
             painter.setFont(self._font)
             painter.setPen(QColor("#ffffff") if selected else QColor("#1c140c"))
             painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), shown)
+            self._paint_channel_chip(painter, channel_chip, channel_shown)
             return
         if empty and not missing:
             wash = QColor(accent)
@@ -461,6 +500,23 @@ class PdfPageCanvas(QWidget):
             painter.setPen(QColor("#f4f4f5"))
         painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), shown)
         painter.setOpacity(1.0)
+        self._paint_channel_chip(painter, channel_chip, channel_shown)
+
+    def _paint_channel_chip(self, painter: QPainter, chip: QRectF, shown: str) -> None:
+        if chip.width() <= 1 or not shown:
+            return
+        painter.save()
+        painter.setOpacity(1.0)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(32, 36, 42))
+        painter.drawRoundedRect(chip, 4, 4)
+        painter.setPen(QPen(QColor("#6e747e"), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(chip.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+        painter.setFont(self._font)
+        painter.setPen(QColor("#8d939c"))
+        painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), shown)
+        painter.restore()
 
     def _move_anchor(self, cue: ScriptCue, pos: QPointF) -> None:
         page = self._page_at(pos, sloppy=True)
@@ -492,7 +548,7 @@ class PdfPageCanvas(QWidget):
         self._selected_id = cue.id
         self._press_cue = cue
         self._press_pos = pos
-        anchor, _chip, _shown = self._layout(cue, self.page_rect(cue.page))
+        anchor, _chip, _shown, _channel_chip, _channel = self._layout(cue, self.page_rect(cue.page))
         self._drag_offset = pos - anchor
         self._dragging = False
         self._reorder_dirty = False
@@ -535,6 +591,25 @@ class PdfPageCanvas(QWidget):
         if not dragged:
             self.trackFocusRequested.emit(cue.track_id)
         self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        cue = self._hit(event.position())
+        self._press_cue = None
+        self._dragging = False
+        self._reorder_dirty = False
+        if cue is None:
+            return
+        self._selected_id = cue.id
+        _anchor, chip, _shown, channel_chip, _channel = self._layout(
+            cue, self.page_rect(cue.page)
+        )
+        edge = channel_chip if channel_chip.width() > 1 else chip
+        anchor = self.mapToGlobal(QPoint(int(edge.right()), int(edge.top())))
+        self.cueInspectRequested.emit(cue.track_id, anchor)
+        self.update()
+        event.accept()
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
@@ -660,6 +735,8 @@ class PdfScriptView(QWidget):
 
     sheetChanged = pyqtSignal(object)
     trackFocusRequested = pyqtSignal(str)
+    cueInspectRequested = pyqtSignal(str, QPoint)
+    cueStepRequested = pyqtSignal(int)
     chromeChanged = pyqtSignal(str)
     collapseRequested = pyqtSignal()
     followSelectionChanged = pyqtSignal(bool)
@@ -689,6 +766,7 @@ class PdfScriptView(QWidget):
         self._track_info = None
         self._mark_armed = False
         self._keep_mark_armed = False
+        self._deck_overlay: PdfDeckOverlay | None = None
 
         self._doc = QPdfDocument(self)
         self._doc.statusChanged.connect(self._on_pdf_status)
@@ -742,6 +820,10 @@ class PdfScriptView(QWidget):
             "Space plays the selected mark, then jumps to the next. "
             "With no mark selected, Space plays the playlist track."
         )
+        self._cue_prev_btn = self._tool_button("Prev", lambda: self.cueStepRequested.emit(-1))
+        self._cue_prev_btn.setToolTip("Previous mark. Loads that track in Preview.")
+        self._cue_next_btn = self._tool_button("Next", lambda: self.cueStepRequested.emit(1))
+        self._cue_next_btn.setToolTip("Next mark. Loads that track in Preview.")
 
         toolbar.addWidget(self._open_btn)
         toolbar.addWidget(self._file_label, 1)
@@ -753,6 +835,8 @@ class PdfScriptView(QWidget):
         toolbar.addWidget(self._clear_btn)
         toolbar.addWidget(self._follow_box)
         toolbar.addWidget(self._step_btn)
+        toolbar.addWidget(self._cue_prev_btn)
+        toolbar.addWidget(self._cue_next_btn)
         toolbar.addWidget(self._collapse_btn)
         root.addLayout(toolbar)
 
@@ -773,6 +857,7 @@ class PdfScriptView(QWidget):
         self._canvas = PdfPageCanvas()
         self._canvas.edited.connect(self._on_canvas_edited)
         self._canvas.trackFocusRequested.connect(self._on_canvas_track_focus)
+        self._canvas.cueInspectRequested.connect(self.cueInspectRequested.emit)
         self._canvas.pdfDropped.connect(self.open_pdf_path)
         self._canvas.zoomRequested.connect(self._on_zoom_steps)
         self._canvas.bind(self._cues)
@@ -783,7 +868,7 @@ class PdfScriptView(QWidget):
         root.addWidget(self._scroll, 1)
 
         self._hint = QLabel(
-            "Scroll through the pages. Click a line to load that track."
+            "Click a line to load that track. Double-click it for EQ, reverb, and delay."
         )
         self._hint.setObjectName("sectionLabel")
         self._hint.setWordWrap(True)
@@ -796,6 +881,31 @@ class PdfScriptView(QWidget):
         self._page_save.setSingleShot(True)
         self._page_save.timeout.connect(self._emit)
         self._sync_nav()
+
+    def cue_step_buttons(self) -> tuple[QPushButton, QPushButton]:
+        return self._cue_prev_btn, self._cue_next_btn
+
+    def attach_deck_overlay(self, overlay: PdfDeckOverlay) -> None:
+        self._deck_overlay = overlay
+        overlay.setParent(self)
+        self._place_deck_overlay()
+        overlay.show()
+        overlay.raise_()
+
+    def _place_deck_overlay(self) -> None:
+        overlay = self._deck_overlay
+        if overlay is None:
+            return
+        overlay.adjustSize()
+        geo = self._scroll.geometry()
+        x = geo.right() - overlay.width() - 8
+        y = geo.top() + 8
+        overlay.move(max(geo.left() + 8, x), y)
+        overlay.raise_()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_deck_overlay()
 
     def set_follow_selection(self, enabled: bool) -> None:
         checked = bool(enabled)
@@ -1545,6 +1655,35 @@ class PdfScriptWindow(QMainWindow):
         self.setCentralWidget(self.view)
         self.view.chromeChanged.connect(self.setWindowTitle)
         self.setWindowTitle("PDF")
+        self._decks: PdfDeckOverlay | None = None
+
+    def attach_decks(self, player) -> None:
+        if self._decks is not None:
+            return
+        self._decks = PdfDeckOverlay(player, self.view)
+        self.view.attach_deck_overlay(self._decks)
+        if self.isVisible():
+            self._decks.set_active(True)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        if self._decks is not None:
+            self._decks.set_active(True)
+            self.view._place_deck_overlay()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        if self._decks is not None:
+            self._decks.set_active(False)
+        super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() != QEvent.Type.WindowStateChange:
+            return
+        player = self.parent()
+        notify = getattr(player, "_on_playback_occlusion", None)
+        if callable(notify):
+            notify()
 
     def set_services(self, **kwargs) -> None:
         self.view.set_services(**kwargs)

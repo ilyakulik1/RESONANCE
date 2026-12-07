@@ -305,3 +305,37 @@ QDoubleSpinBox#stepperSpin {
     font-weight: bold;
     padding: 0 {{spacing.xs}};
 }
+
+QFrame#pdfDeckOverlay {
+    background-color: {{colors.bg_surface}};
+    border: 1px solid {{colors.border}};
+    border-radius: {{radius.md}};
+}
+
+QLabel#pdfDeckRole {
+    color: {{colors.accent}};
+    font-size: {{typography.size_xs}};
+    font-weight: bold;
+}
+
+QLabel#pdfDeckTitle {
+    color: {{colors.text_primary}};
+    font-size: {{typography.size_xs}};
+}
+
+QLabel#pdfDeckTime {
+    color: {{colors.text_secondary}};
+    font-size: {{typography.size_xs}};
+    font-family: "Menlo", "Monaco", "Consolas", monospace;
+}
+
+QWidget#trackEqFxBody,
+QWidget#trackEqFxSide {
+    background-color: {{colors.bg_primary}};
+}
+
+QLabel#pdfFxCaption,
+QLabel#pdfFxValue {
+    color: {{colors.text_secondary}};
+    font-size: {{typography.size_xs}};
+}
