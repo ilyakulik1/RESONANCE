@@ -495,7 +495,9 @@ class MainWindowUi:
             return btn
 
         window.btn_open_eq = make_fx_button(
-            "EQ", "Show or hide the equalizer", window.toggle_eq_window
+            "PROPS",
+            "Track properties — EQ, reverb, delay",
+            window.toggle_track_props_window,
         )
         window.btn_open_mixer = make_fx_button(
             "MIXER", "Show or hide the audio mixer", window.toggle_mixer_window

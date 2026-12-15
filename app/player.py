@@ -230,6 +230,8 @@ class AudioPlayer(QMainWindow):
         ]
         self._aux_players: dict[str, PcmAirPlayer] = {}
         self._aux_channel_meta: dict[str, dict] = {}
+        # Dying one-shots: keep playing while volume fades after a retrigger.
+        self._aux_fade_tails: list[dict] = []
         self._mixer_channel_counter = 1
         # Which program strip each crossfade deck is currently feeding.
         self._deck_channel_id = [MAIN_CHANNEL_ID, MAIN_CHANNEL_ID]
@@ -493,6 +495,7 @@ class AudioPlayer(QMainWindow):
 
     def _load_mixer_config(self, data: dict) -> None:
         # Tear down existing aux
+        self._clear_aux_fade_tails()
         for cid, player in list(self._aux_players.items()):
             try:
                 player.stop()
@@ -570,6 +573,8 @@ class AudioPlayer(QMainWindow):
             player.set_mix_sample_rate(rate)
         for player in self._aux_players.values():
             player.set_mix_sample_rate(rate)
+        for player in self._aux_tail_players():
+            player.set_mix_sample_rate(rate)
 
     def _on_mixer_peaks(self, peaks: dict) -> None:
         panel = getattr(self, "audio_mixer_panel", None)
@@ -581,7 +586,111 @@ class AudioPlayer(QMainWindow):
         player.set_external_mix(True)
         player.set_mix_sample_rate(self._mix_bus.sample_rate())
         player.audioOutput().setVolume(1.0)
+        player.set_spectrum_enabled(True)
         return player
+
+    def _aux_tail_players(self) -> list[PcmAirPlayer]:
+        players: list[PcmAirPlayer] = []
+        for entry in getattr(self, "_aux_fade_tails", ()):
+            player = entry.get("player")
+            if player is not None:
+                players.append(player)
+        return players
+
+    def _dispose_aux_player(self, player: PcmAirPlayer | None) -> None:
+        if player is None:
+            return
+        try:
+            player.playbackStateChanged.disconnect()
+        except TypeError:
+            pass
+        try:
+            player.mediaStatusChanged.disconnect()
+        except TypeError:
+            pass
+        try:
+            player.stop()
+        except Exception:
+            pass
+        player.deleteLater()
+
+    def _finish_aux_fade_tail(self, entry: dict) -> None:
+        tails = getattr(self, "_aux_fade_tails", None)
+        if not isinstance(tails, list):
+            return
+        if entry in tails:
+            tails.remove(entry)
+        fader = entry.get("fader")
+        if fader is not None:
+            fader.cancel()
+        self._dispose_aux_player(entry.get("player"))
+        self._rebuild_mix_bus_channels()
+        self._update_playback_keep_awake()
+
+    def _clear_aux_fade_tails(self, *, channel_id: str | None = None) -> None:
+        tails = getattr(self, "_aux_fade_tails", None)
+        if not isinstance(tails, list) or not tails:
+            return
+        cid = str(channel_id or "").strip() if channel_id is not None else None
+        keep: list[dict] = []
+        changed = False
+        for entry in list(tails):
+            if cid is not None and str(entry.get("channel_id") or "") != cid:
+                keep.append(entry)
+                continue
+            fader = entry.get("fader")
+            if fader is not None:
+                fader.cancel()
+            self._dispose_aux_player(entry.get("player"))
+            changed = True
+        self._aux_fade_tails = keep
+        if changed:
+            self._rebuild_mix_bus_channels()
+            self._update_playback_keep_awake()
+
+    def _release_aux_player_for_retrigger(self, channel_id: str) -> PcmAirPlayer | None:
+        """Hand the live aux player to a fade-out tail; return a fresh one for play."""
+        cid = str(channel_id or "").strip()
+        old = self._aux_players.get(cid)
+        if old is None:
+            return None
+        fade_ms = int(self._space_fade_duration_ms()) if hasattr(self, "fade_duration_spin") else 0
+        playing = (
+            old.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            and old.source().isValid()
+        )
+        if not playing or fade_ms <= 0:
+            return old
+
+        # Detach overlay callbacks so stopping the tail cannot clear the new take.
+        try:
+            old.playbackStateChanged.disconnect()
+        except TypeError:
+            pass
+        try:
+            old.mediaStatusChanged.disconnect()
+        except TypeError:
+            pass
+
+        out = old.audioOutput()
+        start_vol = float(out.volume())
+
+        def _apply_tail_volume(volume: float, *, player=old) -> None:
+            player.audioOutput().setVolume(max(0.0, min(1.0, float(volume))))
+
+        fader = VolumeFader(_apply_tail_volume, self)
+        fader.sync_volume(start_vol)
+        entry = {"channel_id": cid, "player": old, "fader": fader}
+        if not hasattr(self, "_aux_fade_tails") or self._aux_fade_tails is None:
+            self._aux_fade_tails = []
+        self._aux_fade_tails.append(entry)
+
+        replacement = self._make_aux_player()
+        replacement.audioOutput().setMuted(bool(self._air_no_output))
+        self._aux_players[cid] = replacement
+        self._rebuild_mix_bus_channels()
+        fader.fade_to(0.0, fade_ms, on_complete=lambda e=entry: self._finish_aux_fade_tail(e))
+        return replacement
 
     def _channel_info(self, channel_id: str) -> dict | None:
         cid = str(channel_id or "")
@@ -612,10 +721,21 @@ class AudioPlayer(QMainWindow):
                         )
             else:
                 player = self._aux_players.get(cid)
-                if player is None:
+                if player is not None:
+                    out = player.audioOutput()
+                    sources.append((player.read_float_interleaved, out.effective_volume))
+                for tail in getattr(self, "_aux_fade_tails", ()):
+                    if str(tail.get("channel_id") or "") != cid:
+                        continue
+                    tail_player = tail.get("player")
+                    if tail_player is None:
+                        continue
+                    tail_out = tail_player.audioOutput()
+                    sources.append(
+                        (tail_player.read_float_interleaved, tail_out.effective_volume)
+                    )
+                if not sources:
                     continue
-                out = player.audioOutput()
-                sources.append((player.read_float_interleaved, out.effective_volume))
             channels.append(
                 MixBusChannel(
                     channel_id=cid,
@@ -803,6 +923,7 @@ class AudioPlayer(QMainWindow):
                 player.stop()
             except Exception:
                 pass
+        self._clear_aux_fade_tails()
         self._aux_channel_meta.clear()
         self._refresh_aux_playlist_overlays(relayout=True)
         self._sync_mixer_transport()
@@ -966,13 +1087,18 @@ class AudioPlayer(QMainWindow):
         base = (
             self._playback_volume if base_volume is None else float(base_volume)
         )
-        timeline = meta.get("timeline")
-        if isinstance(timeline, TimelineState):
-            vol = self._aux_volume_for_position(
-                int(player.position()), timeline, base
-            )
-        else:
+        # During FX ring-out the playhead sits at range end (timeline fade
+        # would mute to 0 and kill the reverb/delay tail).
+        if getattr(player, "is_fx_ringout", lambda: False)():
             vol = base
+        else:
+            timeline = meta.get("timeline")
+            if isinstance(timeline, TimelineState):
+                vol = self._aux_volume_for_position(
+                    int(player.position()), timeline, base
+                )
+            else:
+                vol = base
         out = player.audioOutput()
         out.setVolume(max(0.0, min(1.0, vol)))
         out.setMuted(bool(self._air_no_output))
@@ -993,13 +1119,12 @@ class AudioPlayer(QMainWindow):
             try:
                 if player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
                     finished.append(cid)
-                    try:
-                        player.stop()
-                    except Exception:
-                        pass
                     continue
             except Exception:
                 pass
+            # Reverb/delay still ringing after dry end — keep the strip alive.
+            if getattr(player, "is_fx_ringout", lambda: False)():
+                continue
             position = int(player.position())
             player_dur = int(player.duration() or 0)
             timeline = meta.get("timeline")
@@ -1012,11 +1137,15 @@ class AudioPlayer(QMainWindow):
             effective_end = range_end if range_end > 0 else player_dur
             # MP3 container duration can exceed decoded PCM — allow a small slack.
             if effective_end > 0 and position >= max(0, effective_end - 40):
-                try:
-                    player.stop()
-                except Exception:
-                    pass
-                finished.append(cid)
+                begin = getattr(player, "begin_fx_ringout", None)
+                if callable(begin):
+                    begin()
+                else:
+                    try:
+                        player.stop()
+                    except Exception:
+                        pass
+                    finished.append(cid)
                 continue
             # Decoded audio ended but probe duration is longer: position stalls.
             if meta.get("_stall_pos") == position:
@@ -1029,11 +1158,15 @@ class AudioPlayer(QMainWindow):
                 and position > 0
                 and (effective_end <= 0 or position >= max(0, int(effective_end * 0.85)))
             ):
-                try:
-                    player.stop()
-                except Exception:
-                    pass
-                finished.append(cid)
+                begin = getattr(player, "begin_fx_ringout", None)
+                if callable(begin):
+                    begin()
+                else:
+                    try:
+                        player.stop()
+                    except Exception:
+                        pass
+                    finished.append(cid)
                 continue
         for cid in finished:
             self._clear_aux_channel_overlay(cid)
@@ -1090,6 +1223,7 @@ class AudioPlayer(QMainWindow):
                 player.stop()
             except Exception:
                 pass
+        self._clear_aux_fade_tails(channel_id=cid)
         self._clear_aux_channel_overlay(cid)
 
     def rewind_sample_channel(self, channel_id: str) -> None:
@@ -1245,10 +1379,16 @@ class AudioPlayer(QMainWindow):
             return
         for cid in finished:
             player = self._aux_players.get(cid)
+            if player is not None and getattr(player, "is_fx_ringout", lambda: False)():
+                continue
             if (
                 player is not None
                 and player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
             ):
+                begin = getattr(player, "begin_fx_ringout", None)
+                if callable(begin):
+                    begin()
+                    continue
                 try:
                     player.stop()
                 except Exception:
@@ -1266,7 +1406,9 @@ class AudioPlayer(QMainWindow):
     ) -> bool:
         if not file_path or not os.path.isfile(file_path):
             return False
-        player = self._aux_players.get(channel_id)
+        player = self._release_aux_player_for_retrigger(channel_id)
+        if player is None:
+            player = self._aux_players.get(channel_id)
         if player is None:
             return False
         self._mix_bus.ensure_running()
@@ -1278,10 +1420,12 @@ class AudioPlayer(QMainWindow):
             player.mediaStatusChanged.disconnect()
         except TypeError:
             pass
-        try:
-            player.stop()
-        except Exception:
-            pass
+        # Fresh replacement already has no source; reused player needs a hard stop.
+        if player.source().isValid():
+            try:
+                player.stop()
+            except Exception:
+                pass
 
         # Persist latest preview/air markers for this instance before take.
         if item is not None:
@@ -1446,6 +1590,8 @@ class AudioPlayer(QMainWindow):
                 output.setMuted(True)
             for player in self._aux_players.values():
                 player.audioOutput().setMuted(True)
+            for player in self._aux_tail_players():
+                player.audioOutput().setMuted(True)
             self._mix_bus.set_muted(True)
             mixer = getattr(self, "video_mixer", None)
             if mixer is not None:
@@ -1459,6 +1605,8 @@ class AudioPlayer(QMainWindow):
         for output in self._outputs:
             output.setMuted(False)
         for player in self._aux_players.values():
+            player.audioOutput().setMuted(False)
+        for player in self._aux_tail_players():
             player.audioOutput().setMuted(False)
         if hasattr(self, "volume_fader"):
             self._reapply_output_volume()
@@ -2096,6 +2244,46 @@ class AudioPlayer(QMainWindow):
         win = getattr(self, "eq_window", None)
         self._set_panel_visible(win, not (win.isVisible() if win is not None else False))
 
+    def toggle_track_props_window(self, _checked: bool = False) -> None:
+        """Show or hide track properties (EQ / reverb / delay) for the active item."""
+        window = getattr(self, "_track_eq_fx_window", None)
+        if window is not None and window.isVisible():
+            window.hide()
+            self._sync_audio_fx_buttons()
+            return
+        item = self._track_props_target_item()
+        if item is None:
+            self._sync_audio_fx_buttons()
+            return
+        track_id = ensure_item_track_id(item)
+        if not track_id:
+            self._sync_audio_fx_buttons()
+            return
+        self.open_track_eq_fx(track_id)
+        self._sync_audio_fx_buttons()
+
+    def _track_props_target_item(self):
+        """Prefer air/sample on-air item, then preview, then playlist selection."""
+        if self.current_playing_item is not None:
+            return self.current_playing_item
+        for meta in getattr(self, "_aux_channel_meta", {}).values():
+            item = meta.get("item")
+            if item is not None:
+                return item
+        preview = getattr(self, "_preview_item", None)
+        if preview is not None:
+            return preview
+        focused = self._focused_playlist() if hasattr(self, "_focused_playlist") else None
+        if focused is not None:
+            current = focused.currentItem()
+            if current is not None:
+                return current
+        for playlist in getattr(self, "playlists", []) or []:
+            current = playlist.currentItem()
+            if current is not None:
+                return current
+        return None
+
     def toggle_mixer_window(self, _checked: bool = False) -> None:
         win = getattr(self, "mixer_window", None)
         self._set_panel_visible(win, not (win.isVisible() if win is not None else False))
@@ -2131,7 +2319,10 @@ class AudioPlayer(QMainWindow):
 
     def _sync_audio_fx_buttons(self) -> None:
         for win, button in (
-            (getattr(self, "eq_window", None), getattr(self, "btn_open_eq", None)),
+            (
+                getattr(self, "_track_eq_fx_window", None),
+                getattr(self, "btn_open_eq", None),
+            ),
             (getattr(self, "mixer_window", None), getattr(self, "btn_open_mixer", None)),
         ):
             if button is None:
@@ -2261,6 +2452,8 @@ class AudioPlayer(QMainWindow):
         """Poll post-EQ spectrum bins from the PCM air player (no second PyAV reader)."""
         for player in self._players:
             player.set_spectrum_enabled(True)
+        for player in getattr(self, "_aux_players", {}).values():
+            player.set_spectrum_enabled(True)
         self._spectrum_timer = QTimer(self)
         self._spectrum_timer.setInterval(80)
         self._spectrum_timer.timeout.connect(self._poll_air_spectrum)
@@ -2270,32 +2463,73 @@ class AudioPlayer(QMainWindow):
         self._spectrum_smooth = None
         if hasattr(self, "file_properties_panel"):
             self.file_properties_panel.set_spectrum(None, None)
+        props = getattr(self, "_track_eq_fx_window", None)
+        if props is not None:
+            props.set_spectrum(None, None)
+
+    def _spectrum_snapshot_for_props_key(self, key: str):
+        """Best live spectrum for the track open in Track Properties."""
+        if not key:
+            return None
+        for player, path, item in self._iter_live_dsp_targets():
+            if not self._player_matches_settings_key(key, path, item):
+                continue
+            if player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                continue
+            snap = player.spectrum_bins_snapshot()
+            if snap is not None:
+                return snap
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            return self.player.spectrum_bins_snapshot()
+        return None
 
     def _poll_air_spectrum(self) -> None:
-        if not hasattr(self, "file_properties_panel"):
+        props = getattr(self, "_track_eq_fx_window", None)
+        props_visible = bool(props is not None and props.isVisible())
+        panel_visible = bool(
+            hasattr(self, "file_properties_panel")
+            and self.file_properties_panel.isVisible()
+            and not self.file_properties_panel.is_bypassed()
+        )
+        if not props_visible and not panel_visible:
             return
-        if not self.file_properties_panel.isVisible():
+
+        try:
+            import numpy as np
+        except Exception:
             return
-        if self.file_properties_panel.is_bypassed():
-            return
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
-            if self._spectrum_smooth is not None:
-                self._clear_air_spectrum()
-            return
-        snap = self.player.spectrum_bins_snapshot()
+
+        panel_snap = None
+        if panel_visible:
+            if self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
+                if self._spectrum_smooth is not None:
+                    self._clear_air_spectrum()
+            else:
+                panel_snap = self.player.spectrum_bins_snapshot()
+
+        props_snap = None
+        if props_visible:
+            props_snap = self._spectrum_snapshot_for_props_key(props.track_key())
+            if props_snap is None and panel_snap is not None:
+                props_snap = panel_snap
+            if props_snap is None:
+                props.set_spectrum(None, None)
+
+        snap = props_snap or panel_snap
         if snap is None:
             return
         freqs, db = snap
         try:
-            import numpy as np
-
             if self._spectrum_smooth is None or self._spectrum_smooth.shape != db.shape:
                 self._spectrum_smooth = db
             else:
                 rising = db > self._spectrum_smooth
                 alpha = np.where(rising, 0.45, 0.2)
                 self._spectrum_smooth = self._spectrum_smooth + alpha * (db - self._spectrum_smooth)
-            self.file_properties_panel.set_spectrum(freqs, self._spectrum_smooth)
+            if panel_visible:
+                self.file_properties_panel.set_spectrum(freqs, self._spectrum_smooth)
+            if props_visible and props_snap is not None:
+                props.set_spectrum(freqs, self._spectrum_smooth)
             if self._master_eq_window is not None:
                 self._master_eq_window.set_spectrum(freqs, self._spectrum_smooth)
         except Exception:
@@ -3014,6 +3248,7 @@ class AudioPlayer(QMainWindow):
             window = TrackEqFxWindow(self)
             window.eqEdited.connect(self._on_track_eq_fx_eq_edited)
             window.fxEdited.connect(self._on_track_eq_fx_fx_edited)
+            window.visibilityChanged.connect(self._sync_audio_fx_buttons)
             self._track_eq_fx_window = window
         return window
 
@@ -3036,8 +3271,11 @@ class AudioPlayer(QMainWindow):
     def _present_track_eq_fx_window(
         self, window: TrackEqFxWindow, anchor: QPoint | None = None
     ) -> None:
-        if not window.isVisible():
+        # PDF cue click stays compact beside the mark; PROPS opens full size.
+        if anchor is not None:
             window.resize(560, 340)
+        elif not window.isVisible():
+            window.resize(980, 640)
         width = window.width()
         height = window.height()
         screen = QApplication.screenAt(anchor) if anchor is not None else None
@@ -9790,6 +10028,9 @@ class AudioPlayer(QMainWindow):
         for player in getattr(self, "_aux_players", {}).values():
             if self._is_media_playing(player):
                 return True
+        for player in self._aux_tail_players():
+            if self._is_media_playing(player):
+                return True
         return False
 
     def _update_playback_keep_awake(self) -> None:
@@ -10229,6 +10470,10 @@ class AudioPlayer(QMainWindow):
         else:
             self.volume_fader.advance()
         self._preview_volume_fader.advance()
+        for entry in list(getattr(self, "_aux_fade_tails", ())):
+            fader = entry.get("fader")
+            if fader is not None:
+                fader.advance()
         if self._preview_player.duration() > 0 and not self._is_window_resizing:
             preview_position = self._preview_player.position()
             if (

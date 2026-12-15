@@ -8,11 +8,14 @@ from dataclasses import dataclass
 
 import numpy as np
 
-_COMB_LEFT = (1116, 1188, 1277, 1356)
-_COMB_RIGHT = (1139, 1211, 1300, 1379)
-_ALLPASS_LEFT = (556, 441)
-_ALLPASS_RIGHT = (579, 464)
+# Freeverb-style mutually-prime comb/allpass lengths at 44.1 kHz.
+_COMB_LEFT = (1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617)
+_COMB_RIGHT = (1139, 1211, 1300, 1379, 1445, 1514, 1580, 1640)
+_ALLPASS_LEFT = (556, 441, 341, 225)
+_ALLPASS_RIGHT = (579, 464, 364, 248)
 _MAX_DELAY_SECONDS = 2.0
+_TAIL_FLOOR = 1.8e-4
+_TAIL_DECAY = 0.9994
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -28,8 +31,9 @@ def _as_float(value: object, default: float) -> float:
 
 @dataclass
 class TrackFxState:
-    """Saved reverb and delay for one track instance."""
+    """Saved reverb, delay, and track gain for one track instance."""
 
+    gain_db: float = 0.0
     reverb_on: bool = False
     reverb_mix: float = 0.28
     reverb_time: float = 1.8
@@ -42,7 +46,13 @@ class TrackFxState:
     delay_tone: float = 0.62
 
     def to_dict(self) -> dict:
+        gain = float(self.gain_db)
+        if gain < -60.5:
+            gain = -120.0
+        else:
+            gain = _clamp(gain, -60.0, 10.0)
         return {
+            "gain_db": round(gain, 3),
             "reverb_on": bool(self.reverb_on),
             "reverb_mix": round(_clamp(self.reverb_mix, 0.0, 1.0), 4),
             "reverb_time": round(_clamp(self.reverb_time, 0.2, 8.0), 3),
@@ -60,6 +70,8 @@ class TrackFxState:
         if not isinstance(data, dict):
             return cls()
         state = cls()
+        raw_gain = _as_float(data.get("gain_db"), state.gain_db)
+        state.gain_db = -120.0 if raw_gain < -60.5 else _clamp(raw_gain, -60.0, 10.0)
         state.reverb_on = bool(data.get("reverb_on", False))
         state.reverb_mix = _clamp(_as_float(data.get("reverb_mix"), state.reverb_mix), 0.0, 1.0)
         state.reverb_time = _clamp(_as_float(data.get("reverb_time"), state.reverb_time), 0.2, 8.0)
@@ -108,6 +120,7 @@ class DelayProcessor:
         self._delay_samples = 1
         self._write = 0
         self._lp = [0.0] * self._channels
+        self._tail_env = 0.0
         self._buf: list[np.ndarray] = []
         self._alloc_locked()
 
@@ -141,6 +154,10 @@ class DelayProcessor:
         with self._lock:
             self._clear_locked()
 
+    def has_tail(self) -> bool:
+        with self._lock:
+            return self._enabled and self._mix > 0.0008 and self._tail_env > _TAIL_FLOOR
+
     def process_interleaved(self, interleaved: np.ndarray) -> np.ndarray:
         if interleaved.size == 0:
             return interleaved
@@ -150,6 +167,7 @@ class DelayProcessor:
             raw = raw[: raw.size - (raw.size % channels)]
         with self._lock:
             if not self._enabled or self._mix <= 0.0008:
+                self._tail_env *= _TAIL_DECAY
                 return raw
             frames = raw.reshape(-1, channels)
             out = np.empty_like(frames)
@@ -162,6 +180,7 @@ class DelayProcessor:
             damp = (1.0 - self._tone) * 0.92
             keep = 1.0 - damp
             count = int(frames.shape[0])
+            peak = 0.0
             for index in range(count):
                 read = write - delay
                 if read < 0:
@@ -177,11 +196,16 @@ class DelayProcessor:
                     elif written < -2.0:
                         written = -2.0
                     self._buf[channel][write] = written
-                    out[index, channel] = sample * dry + delayed * mix
+                    wet = delayed * mix
+                    out[index, channel] = sample * dry + wet
+                    abs_wet = abs(wet)
+                    if abs_wet > peak:
+                        peak = abs_wet
                 write += 1
                 if write >= size:
                     write = 0
             self._write = write
+            self._tail_env = max(peak, self._tail_env * _TAIL_DECAY)
             return out.reshape(-1)
 
     def _alloc_locked(self) -> None:
@@ -189,12 +213,14 @@ class DelayProcessor:
         self._buf = [np.zeros(length, dtype=np.float32) for _ in range(self._channels)]
         self._write = 0
         self._lp = [0.0] * self._channels
+        self._tail_env = 0.0
 
     def _clear_locked(self) -> None:
         for buffer in self._buf:
             buffer.fill(0.0)
         self._write = 0
         self._lp = [0.0] * self._channels
+        self._tail_env = 0.0
 
     def _apply_locked(self) -> None:
         if not self._buf:
@@ -205,7 +231,7 @@ class DelayProcessor:
 
 
 class ReverbProcessor:
-    """Short stereo reverb: four combs and two allpasses per channel."""
+    """Stereo Freeverb-style room: 8 combs + 4 allpasses, HF damping, soft input."""
 
     def __init__(self, *, channels: int = 2, sample_rate: float = 44100.0):
         self._channels = 2 if int(channels) != 2 else 2
@@ -217,6 +243,10 @@ class ReverbProcessor:
         self._feedback = 0.35
         self._tone = 0.55
         self._damp = 0.4
+        self._wet_gain = 0.085
+        self._input_lp_l = 0.0
+        self._input_lp_r = 0.0
+        self._tail_env = 0.0
         self._combs: list[list[_Line]] = [[], []]
         self._allpass: list[list[_Line]] = [[], []]
         self._comb_gain: list[list[float]] = [[], []]
@@ -253,6 +283,10 @@ class ReverbProcessor:
         with self._lock:
             self._clear_locked()
 
+    def has_tail(self) -> bool:
+        with self._lock:
+            return self._enabled and self._mix > 0.0008 and self._tail_env > _TAIL_FLOOR
+
     def process_interleaved(self, interleaved: np.ndarray) -> np.ndarray:
         if interleaved.size == 0:
             return interleaved
@@ -261,45 +295,81 @@ class ReverbProcessor:
             raw = raw[: raw.size - (raw.size % 2)]
         with self._lock:
             if not self._enabled or self._mix <= 0.0008 or not self._combs[0]:
+                self._tail_env *= _TAIL_DECAY
                 return raw
             frames = raw.reshape(-1, 2)
             out = np.empty_like(frames)
             mix = self._mix
-            dry = 1.0 - mix
+            dry = math.cos(mix * math.pi * 0.5)
+            wet_mix = math.sin(mix * math.pi * 0.5) * self._wet_gain
             damp = self._damp
             damp_keep = 1.0 - damp
+            # Tone opens the input into the tank (brighter = more HF energy).
+            input_a = 0.22 + self._tone * 0.55
+            input_b = 1.0 - input_a
             combs = self._combs
             gains = self._comb_gain
             allpasses = self._allpass
+            lp_l = self._input_lp_l
+            lp_r = self._input_lp_r
             count = int(frames.shape[0])
+            peak = 0.0
+            inv_combs = 1.0 / max(1, len(combs[0]))
             for index in range(count):
-                for channel in range(2):
-                    sample = float(frames[index, channel])
-                    wet = 0.0
-                    for comb, gain in zip(combs[channel], gains[channel]):
-                        delayed = float(comb.buf[comb.idx])
-                        comb.store = damp_keep * delayed + damp * comb.store
-                        written = sample + comb.store * gain
-                        if written > 2.0:
-                            written = 2.0
-                        elif written < -2.0:
-                            written = -2.0
-                        comb.buf[comb.idx] = written
-                        comb.idx += 1
-                        if comb.idx >= comb.buf.shape[0]:
-                            comb.idx = 0
-                        wet += delayed
-                    wet *= 0.25
-                    for line in allpasses[channel]:
-                        buffered = float(line.buf[line.idx])
-                        filtered = -wet + buffered
-                        line.buf[line.idx] = wet + buffered * 0.5
-                        line.idx += 1
-                        if line.idx >= line.buf.shape[0]:
-                            line.idx = 0
-                        wet = filtered
-                    out[index, channel] = sample * dry + wet * mix
+                left = float(frames[index, 0])
+                right = float(frames[index, 1])
+                lp_l = input_a * left + input_b * lp_l
+                lp_r = input_a * right + input_b * lp_r
+                wet_l = self._tank_sample(lp_l, combs[0], gains[0], allpasses[0], damp, damp_keep, inv_combs)
+                wet_r = self._tank_sample(lp_r, combs[1], gains[1], allpasses[1], damp, damp_keep, inv_combs)
+                # Mild crossfeed avoids two independent mono rooms.
+                cross_l = wet_l * 0.9 + wet_r * 0.1
+                cross_r = wet_r * 0.9 + wet_l * 0.1
+                out[index, 0] = left * dry + cross_l * wet_mix
+                out[index, 1] = right * dry + cross_r * wet_mix
+                abs_wet = max(abs(cross_l), abs(cross_r)) * abs(wet_mix)
+                if abs_wet > peak:
+                    peak = abs_wet
+            self._input_lp_l = lp_l
+            self._input_lp_r = lp_r
+            self._tail_env = max(peak, self._tail_env * _TAIL_DECAY)
             return out.reshape(-1)
+
+    @staticmethod
+    def _tank_sample(
+        sample: float,
+        combs: list[_Line],
+        gains: list[float],
+        allpasses: list[_Line],
+        damp: float,
+        damp_keep: float,
+        inv_combs: float,
+    ) -> float:
+        wet = 0.0
+        for comb, gain in zip(combs, gains):
+            delayed = float(comb.buf[comb.idx])
+            # Freeverb lowpass in the feedback path (air absorption).
+            comb.store = damp_keep * delayed + damp * comb.store
+            written = sample + comb.store * gain
+            if written > 1.5:
+                written = 1.5
+            elif written < -1.5:
+                written = -1.5
+            comb.buf[comb.idx] = written
+            comb.idx += 1
+            if comb.idx >= comb.buf.shape[0]:
+                comb.idx = 0
+            wet += delayed
+        wet *= inv_combs
+        for line in allpasses:
+            buffered = float(line.buf[line.idx])
+            filtered = -wet + buffered
+            line.buf[line.idx] = wet + buffered * 0.5
+            line.idx += 1
+            if line.idx >= line.buf.shape[0]:
+                line.idx = 0
+            wet = filtered
+        return wet
 
     def _build_locked(self) -> None:
         scale = self._sample_rate / 44100.0 if self._sample_rate > 0 else 1.0
@@ -309,27 +379,36 @@ class ReverbProcessor:
 
         self._combs = [lines(_COMB_LEFT), lines(_COMB_RIGHT)]
         self._allpass = [lines(_ALLPASS_LEFT), lines(_ALLPASS_RIGHT)]
+        self._input_lp_l = 0.0
+        self._input_lp_r = 0.0
+        self._tail_env = 0.0
 
     def _clear_locked(self) -> None:
         for bank in (self._combs, self._allpass):
             for channel in bank:
                 for line in channel:
                     line.clear()
+        self._input_lp_l = 0.0
+        self._input_lp_r = 0.0
+        self._tail_env = 0.0
 
     def _apply_locked(self) -> None:
         if not self._combs[0]:
             self._build_locked()
-        self._damp = (1.0 - self._tone) * 0.85
+        # Higher tone → less damping (brighter). Keep a floor so short rooms
+        # do not ring like a ceramic bowl.
+        self._damp = 0.22 + (1.0 - self._tone) * 0.68
         user = self._feedback / 0.9 if self._feedback > 0 else 0.0
         user = _clamp(user, 0.0, 1.0)
         rate = max(1.0, self._sample_rate)
+        # Time ≈ RT60; Feedback only lengthens a little.
+        rt60 = max(0.25, self._time * (0.7 + 0.5 * user))
         gains: list[list[float]] = [[], []]
         for channel, bank in enumerate(self._combs):
             for comb in bank:
                 length = max(1, int(comb.buf.shape[0]))
-                base = math.exp(-6.907755 * length / (self._time * rate))
-                if base > 0.96:
-                    base = 0.96
-                gain = base + (0.96 - base) * user * 0.8
-                gains[channel].append(_clamp(gain, 0.0, 0.96))
+                # g = 10^(-3 * delay / RT60)
+                base = math.pow(10.0, -3.0 * length / (rt60 * rate))
+                gains[channel].append(_clamp(base, 0.0, 0.9))
         self._comb_gain = gains
+        self._wet_gain = 0.12 / (0.7 + 0.1 * self._time)

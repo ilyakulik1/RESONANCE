@@ -1,11 +1,11 @@
-"""Compact EQ plus reverb and delay for the track behind a PDF mark."""
+"""Track properties: EQ with spectrum, gain, reverb, and delay."""
 
 from __future__ import annotations
 
 import json
 
 from PyQt6.QtCore import QByteArray, QMimeData, Qt, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QCloseEvent, QHideEvent, QKeySequence, QShortcut, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -22,7 +22,9 @@ _DSP_CLIPBOARD_MIME = "application/x-simpleaudioplayer-track-dsp"
 
 from app.eq_state import EqState
 from app.fx_dsp import TrackFxState
+from app.ui.widgets.section_header import SectionHeader
 from app.widgets.parametric_eq_view import ParametricEqView
+from app.widgets.stem_fader import StemFader, clamp_stem_gain_db
 
 
 class _KnobRow(QWidget):
@@ -46,7 +48,7 @@ class _KnobRow(QWidget):
         self.value_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        self.value_label.setFixedWidth(44)
+        self.value_label.setFixedWidth(48)
         layout.addWidget(self.caption)
         layout.addWidget(self.slider, 1)
         layout.addWidget(self.value_label)
@@ -55,69 +57,167 @@ class _KnobRow(QWidget):
     def slider_value(self) -> int:
         return int(self.slider.value())
 
+    def set_slider_value(self, value: int) -> None:
+        self.slider.blockSignals(True)
+        self.slider.setValue(int(value))
+        self.slider.blockSignals(False)
+
     def _on_slider(self, _value: int) -> None:
         self.changed.emit()
 
 
+class _EffectSection(QWidget):
+    """One effect block: enable toggle + Mix / Time / Feedback / Tone."""
+
+    changed = pyqtSignal()
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        time_low: int,
+        time_high: int,
+        feedback_high: int,
+        parent=None,
+    ):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        self.enable_btn = QPushButton(title)
+        self.enable_btn.setObjectName("waveformToolButton")
+        self.enable_btn.setCheckable(True)
+        self.enable_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.enable_btn.clicked.connect(self._emit)
+        header.addWidget(self.enable_btn, 1)
+        layout.addLayout(header)
+
+        self.mix_row = _KnobRow("Mix", 0, 100)
+        self.time_row = _KnobRow("Time", time_low, time_high)
+        self.feedback_row = _KnobRow("Feedback", 0, feedback_high)
+        self.tone_row = _KnobRow("Tone", 0, 100)
+        for row in (self.mix_row, self.time_row, self.feedback_row, self.tone_row):
+            row.changed.connect(self._emit)
+            layout.addWidget(row)
+
+        self._time_is_seconds = title.lower().startswith("reverb")
+        self._refresh_labels()
+
+    def _emit(self) -> None:
+        self._refresh_labels()
+        self.changed.emit()
+
+    def _refresh_labels(self) -> None:
+        self.mix_row.value_label.setText(f"{self.mix_row.slider_value()}%")
+        self.feedback_row.value_label.setText(f"{self.feedback_row.slider_value()}%")
+        self.tone_row.value_label.setText(f"{self.tone_row.slider_value()}%")
+        if self._time_is_seconds:
+            self.time_row.value_label.setText(f"{self.time_row.slider_value() / 10:.1f}s")
+        else:
+            self.time_row.value_label.setText(f"{self.time_row.slider_value()}ms")
+
+    def set_enabled_fx(self, on: bool) -> None:
+        self.enable_btn.setChecked(bool(on))
+
+    def is_enabled_fx(self) -> bool:
+        return bool(self.enable_btn.isChecked())
+
+    def set_values(self, mix: float, time_value: float, feedback: float, tone: float) -> None:
+        self.mix_row.set_slider_value(int(round(mix * 100)))
+        if self._time_is_seconds:
+            self.time_row.set_slider_value(int(round(time_value * 10)))
+        else:
+            self.time_row.set_slider_value(int(round(time_value)))
+        self.feedback_row.set_slider_value(int(round(feedback * 100)))
+        self.tone_row.set_slider_value(int(round(tone * 100)))
+        self._refresh_labels()
+
+    def values(self) -> tuple[float, float, float, float]:
+        mix = self.mix_row.slider_value() / 100.0
+        tone = self.tone_row.slider_value() / 100.0
+        feedback = self.feedback_row.slider_value() / 100.0
+        if self._time_is_seconds:
+            return mix, self.time_row.slider_value() / 10.0, feedback, tone
+        return mix, float(self.time_row.slider_value()), feedback, tone
+
+
 class TrackEqFxWindow(QMainWindow):
-    """Small editor opened beside a PDF mark."""
+    """Track properties: EQ, gain, reverb, and delay."""
 
     eqEdited = pyqtSignal()
     fxEdited = pyqtSignal()
+    visibilityChanged = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("trackEqFxWindow")
-        self.setWindowTitle("Track EQ")
+        self.setWindowTitle("Track Properties")
         self.setWindowFlag(Qt.WindowType.Window, True)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setMinimumSize(520, 300)
-        self.resize(560, 340)
+        self.resize(980, 640)
         self._key = ""
         self._loading = False
-        self._fx_page = "reverb"
-        self._stored = {
-            "reverb": (0.28, 1.8, 0.35, 0.55),
-            "delay": (0.22, 380.0, 0.32, 0.62),
-        }
 
         body = QWidget()
         body.setObjectName("trackEqFxBody")
         root = QHBoxLayout(body)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(10)
 
-        self.eq_view = ParametricEqView(EqState(), self, compact=True)
-        self.eq_view.setMinimumWidth(280)
+        eq_col = QWidget()
+        eq_layout = QVBoxLayout(eq_col)
+        eq_layout.setContentsMargins(0, 0, 0, 0)
+        eq_layout.setSpacing(6)
+        eq_layout.addWidget(SectionHeader("EQUALIZER"))
+
+        eq_row = QWidget()
+        eq_row_layout = QHBoxLayout(eq_row)
+        eq_row_layout.setContentsMargins(0, 0, 0, 0)
+        eq_row_layout.setSpacing(8)
+
+        self.eq_view = ParametricEqView(EqState(), self, compact=False)
+        self.eq_view.setMinimumWidth(420)
+        self.eq_view.setMinimumHeight(320)
         self.eq_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.eq_view.bandsChanged.connect(self._emit_eq)
         self.eq_view.bypassChanged.connect(lambda _on: self._emit_eq())
-        root.addWidget(self.eq_view, 1)
+        eq_row_layout.addWidget(self.eq_view, 1)
+
+        self.gain_fader = StemFader(self)
+        self.gain_fader.set_caption("GAIN")
+        self.gain_fader.slider.setToolTip(
+            "Track gain (−60…+10 dB, bottom = −∞) · double-click for 0 dB"
+        )
+        self.gain_fader.gainChanged.connect(self._on_gain)
+        eq_row_layout.addWidget(self.gain_fader, 0)
+        eq_layout.addWidget(eq_row, 1)
+        root.addWidget(eq_col, 1)
 
         side = QWidget()
         side.setObjectName("trackEqFxSide")
-        side.setFixedWidth(188)
+        side.setFixedWidth(240)
         side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(0, 0, 0, 0)
-        side_layout.setSpacing(6)
+        side_layout.setSpacing(10)
 
-        self.reverb_btn = self._effect_button("Reverb", self._on_reverb_clicked)
-        self.delay_btn = self._effect_button("Delay", self._on_delay_clicked)
-        side_layout.addWidget(self.reverb_btn)
-        side_layout.addWidget(self.delay_btn)
+        side_layout.addWidget(SectionHeader("REVERB"))
+        self.reverb = _EffectSection(
+            "Reverb", time_low=2, time_high=80, feedback_high=90
+        )
+        self.reverb.changed.connect(self._emit_fx)
+        side_layout.addWidget(self.reverb)
 
-        self._settings = QWidget()
-        settings_layout = QVBoxLayout(self._settings)
-        settings_layout.setContentsMargins(0, 4, 0, 0)
-        settings_layout.setSpacing(4)
-        self.mix_row = _KnobRow("Mix", 0, 100)
-        self.time_row = _KnobRow("Time", 2, 80)
-        self.feedback_row = _KnobRow("Feedback", 0, 90)
-        self.tone_row = _KnobRow("Tone", 0, 100)
-        for row in (self.mix_row, self.time_row, self.feedback_row, self.tone_row):
-            row.changed.connect(self._on_knob)
-            settings_layout.addWidget(row)
-        side_layout.addWidget(self._settings)
+        side_layout.addWidget(SectionHeader("DELAY"))
+        self.delay = _EffectSection(
+            "Delay", time_low=1, time_high=2000, feedback_high=95
+        )
+        self.delay.changed.connect(self._emit_fx)
+        side_layout.addWidget(self.delay)
         side_layout.addStretch(1)
 
         actions = QHBoxLayout()
@@ -136,7 +236,7 @@ class TrackEqFxWindow(QMainWindow):
         side_layout.addLayout(actions)
         root.addWidget(side, 0)
         self.setCentralWidget(body)
-        self._show_page("reverb", commit=False)
+
         QShortcut(QKeySequence.StandardKey.Copy, self, self.copy_settings)
         QShortcut(QKeySequence.StandardKey.Paste, self, self.paste_settings)
         clipboard = QApplication.clipboard()
@@ -150,37 +250,52 @@ class TrackEqFxWindow(QMainWindow):
     def bind_track(self, key: str, title: str, eq: EqState, fx: TrackFxState) -> None:
         self._key = str(key or "")
         name = (title or "").strip() or "Untitled"
-        self.setWindowTitle(f"EQ — {name}")
+        self.setWindowTitle(f"Track — {name}")
         self._loading = True
         try:
             self.eq_view.set_state(EqState.from_dict(eq.to_dict()))
             self._apply_fx(fx)
-            self._show_page(self._fx_page, commit=False)
         finally:
             self._loading = False
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        self._refresh_paste_enabled()
+        self.visibilityChanged.emit()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        super().hideEvent(event)
+        self.visibilityChanged.emit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        event.accept()
+        self.hide()
 
     def eq_state(self) -> EqState:
         return EqState.from_dict(self.eq_view.state().to_dict())
 
     def fx_state(self) -> TrackFxState:
-        self._stored[self._fx_page] = self._read_visible(self._fx_page)
-        reverb = self._stored["reverb"]
-        delay = self._stored["delay"]
+        reverb = self.reverb.values()
+        delay = self.delay.values()
         return TrackFxState(
-            reverb_on=self.reverb_btn.isChecked(),
+            gain_db=clamp_stem_gain_db(self.gain_fader.gain_db()),
+            reverb_on=self.reverb.is_enabled_fx(),
             reverb_mix=reverb[0],
             reverb_time=reverb[1],
             reverb_feedback=reverb[2],
             reverb_tone=reverb[3],
-            delay_on=self.delay_btn.isChecked(),
+            delay_on=self.delay.is_enabled_fx(),
             delay_mix=delay[0],
             delay_time_ms=delay[1],
             delay_feedback=delay[2],
             delay_tone=delay[3],
         )
 
+    def set_spectrum(self, freqs, db) -> None:
+        self.eq_view.set_spectrum(freqs, db)
+
     def copy_settings(self) -> None:
-        """Copy this track's EQ, reverb, and delay onto the clipboard."""
+        """Copy this track's EQ, gain, reverb, and delay onto the clipboard."""
         clipboard = QApplication.clipboard()
         if clipboard is None:
             return
@@ -194,7 +309,7 @@ class TrackEqFxWindow(QMainWindow):
         self._refresh_paste_enabled()
 
     def paste_settings(self) -> None:
-        """Apply copied EQ, reverb, and delay to the track open in this window."""
+        """Apply copied EQ / FX to the track open in this window."""
         payload = self._clipboard_payload()
         if payload is None:
             return
@@ -204,7 +319,6 @@ class TrackEqFxWindow(QMainWindow):
         try:
             self.eq_view.set_state(eq)
             self._apply_fx(fx)
-            self._show_page(self._fx_page, commit=False)
         finally:
             self._loading = False
         self.eqEdited.emit()
@@ -231,24 +345,12 @@ class TrackEqFxWindow(QMainWindow):
         if button is not None:
             button.setEnabled(self._clipboard_payload() is not None)
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._refresh_paste_enabled()
-
     def set_eq_quiet(self, state: EqState) -> None:
         self._loading = True
         try:
             self.eq_view.set_state(EqState.from_dict(state.to_dict()))
         finally:
             self._loading = False
-
-    def _effect_button(self, text: str, slot) -> QPushButton:
-        button = QPushButton(text)
-        button.setObjectName("waveformToolButton")
-        button.setCheckable(True)
-        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        button.clicked.connect(slot)
-        return button
 
     def _emit_eq(self, *_args) -> None:
         if self._loading:
@@ -260,93 +362,16 @@ class TrackEqFxWindow(QMainWindow):
             return
         self.fxEdited.emit()
 
-    def _on_knob(self) -> None:
-        self._refresh_unit_labels()
+    def _on_gain(self, _gain_db: float) -> None:
         self._emit_fx()
-
-    def _on_reverb_clicked(self) -> None:
-        self._select_effect("reverb", self.reverb_btn)
-        self._emit_fx()
-
-    def _on_delay_clicked(self) -> None:
-        self._select_effect("delay", self.delay_btn)
-        self._emit_fx()
-
-    def _select_effect(self, page: str, button: QPushButton) -> None:
-        """Show this effect. A click from the other page keeps it on; a second click bypasses it."""
-        if self._fx_page != page:
-            if not button.isChecked():
-                button.setChecked(True)
-            self._show_page(page)
 
     def _apply_fx(self, fx: TrackFxState) -> None:
-        self.reverb_btn.setChecked(bool(fx.reverb_on))
-        self.delay_btn.setChecked(bool(fx.delay_on))
-        self._stored = {
-            "reverb": (
-                fx.reverb_mix,
-                fx.reverb_time,
-                fx.reverb_feedback,
-                fx.reverb_tone,
-            ),
-            "delay": (
-                fx.delay_mix,
-                fx.delay_time_ms,
-                fx.delay_feedback,
-                fx.delay_tone,
-            ),
-        }
-
-    def _show_page(self, page: str, *, commit: bool = True) -> None:
-        if page not in ("reverb", "delay"):
-            page = "reverb"
-        if commit and page != self._fx_page:
-            self._stored[self._fx_page] = self._read_visible(self._fx_page)
-        self._fx_page = page
-        mix, time_value, feedback, tone = self._stored[page]
-        rows = (self.mix_row, self.time_row, self.feedback_row, self.tone_row)
-        for row in rows:
-            row.slider.blockSignals(True)
-        if page == "reverb":
-            self.time_row.slider.setRange(2, 80)
-            self.feedback_row.slider.setRange(0, 90)
-            self.mix_row.slider.setValue(int(round(mix * 100)))
-            self.time_row.slider.setValue(int(round(time_value * 10)))
-            self.feedback_row.slider.setValue(int(round(feedback * 100)))
-            self.tone_row.slider.setValue(int(round(tone * 100)))
-        else:
-            self.time_row.slider.setRange(1, 2000)
-            self.feedback_row.slider.setRange(0, 95)
-            self.mix_row.slider.setValue(int(round(mix * 100)))
-            self.time_row.slider.setValue(int(round(time_value)))
-            self.feedback_row.slider.setValue(int(round(feedback * 100)))
-            self.tone_row.slider.setValue(int(round(tone * 100)))
-        for row in rows:
-            row.slider.blockSignals(False)
-        self._refresh_unit_labels()
-
-    def _refresh_unit_labels(self) -> None:
-        self.mix_row.value_label.setText(f"{self.mix_row.slider_value()}%")
-        self.feedback_row.value_label.setText(f"{self.feedback_row.slider_value()}%")
-        self.tone_row.value_label.setText(f"{self.tone_row.slider_value()}%")
-        if self._fx_page == "reverb":
-            self.time_row.value_label.setText(f"{self.time_row.slider_value() / 10:.1f}s")
-        else:
-            self.time_row.value_label.setText(f"{self.time_row.slider_value()}ms")
-
-    def _read_visible(self, page: str) -> tuple[float, float, float, float]:
-        mix = self.mix_row.slider_value() / 100.0
-        tone = self.tone_row.slider_value() / 100.0
-        if page == "reverb":
-            return (
-                mix,
-                self.time_row.slider_value() / 10.0,
-                self.feedback_row.slider_value() / 100.0,
-                tone,
-            )
-        return (
-            mix,
-            float(self.time_row.slider_value()),
-            self.feedback_row.slider_value() / 100.0,
-            tone,
+        self.gain_fader.set_gain_db(clamp_stem_gain_db(fx.gain_db))
+        self.reverb.set_enabled_fx(bool(fx.reverb_on))
+        self.reverb.set_values(
+            fx.reverb_mix, fx.reverb_time, fx.reverb_feedback, fx.reverb_tone
+        )
+        self.delay.set_enabled_fx(bool(fx.delay_on))
+        self.delay.set_values(
+            fx.delay_mix, fx.delay_time_ms, fx.delay_feedback, fx.delay_tone
         )

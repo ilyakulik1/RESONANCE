@@ -220,6 +220,7 @@ class PcmAirPlayer(QObject):
         self._delay = DelayProcessor(channels=_TARGET_CHANNELS, sample_rate=44100.0)
         self._reverb = ReverbProcessor(channels=_TARGET_CHANNELS, sample_rate=44100.0)
         self._fx_state = TrackFxState()
+        self._track_gain = 1.0
         self._stem_enabled = False
         self._stem_paths: dict[str, str] = {}
         self._stem_eq = {
@@ -267,6 +268,8 @@ class PcmAirPlayer(QObject):
         self._seek_frame = 0
         self._generation = 0
         self._decode_eof_generation: int | None = None
+        # After dry audio ends, keep Playing while delay/reverb tails decay.
+        self._fx_ringout = False
 
         self._spectrum_enabled = False
         self._spectrum_pcm = np.zeros(_SPECTRUM_PCM_SAMPLES, dtype=np.float32)
@@ -450,6 +453,7 @@ class PcmAirPlayer(QObject):
 
     def stop(self) -> None:
         self.clear_high_cut_sweep()
+        self._fx_ringout = False
         self._stop_pipeline(destroy_sink=not self._external_mix)
         self._position_ms = 0
         self._frames_played = 0
@@ -463,6 +467,41 @@ class PcmAirPlayer(QObject):
         self._spectrum_peak = -20.0
         self._set_playback_state(QMediaPlayer.PlaybackState.StoppedState)
         self.positionChanged.emit(0)
+
+    def begin_fx_ringout(self) -> None:
+        """Stop dry audio and let delay/reverb tails finish before EndOfMedia."""
+        with self._lock:
+            if self._playback_state != QMediaPlayer.PlaybackState.PlayingState:
+                return
+            if self._fx_ringout:
+                return
+            self._fx_ringout = True
+            self._decode_eof_generation = int(self._generation)
+            self._float_pending = np.zeros(0, dtype=np.float32)
+            self._stem_pending[STEM_VOCALS] = np.zeros(0, dtype=np.float32)
+            self._stem_pending[STEM_INSTRUMENTAL] = np.zeros(0, dtype=np.float32)
+            while True:
+                try:
+                    self._chunk_queue.get_nowait()
+                except queue.Empty:
+                    break
+            while True:
+                try:
+                    self._stem_pair_queue.get_nowait()
+                except queue.Empty:
+                    break
+            if not self._fx_has_tail_unlocked():
+                # Nothing to ring — finish on the next position tick / read.
+                pass
+
+    def is_fx_ringout(self) -> bool:
+        return bool(self._fx_ringout)
+
+    def _fx_has_tail_unlocked(self) -> bool:
+        return bool(self._delay.has_tail() or self._reverb.has_tail())
+
+    def _fx_has_tail(self) -> bool:
+        return self._fx_has_tail_unlocked()
 
     def set_master_fx(self, host, copy_index: int = 0) -> None:
         """Attach a MasterFxHost copy that runs after track EQ / stems / gain."""
@@ -598,7 +637,11 @@ class PcmAirPlayer(QObject):
         self._apply_fx_params()
 
     def _apply_fx_params(self) -> None:
+        from app.loudness import db_to_linear
+        from app.widgets.stem_fader import clamp_stem_gain_db
+
         fx = self._fx_state
+        self._track_gain = db_to_linear(clamp_stem_gain_db(fx.gain_db))
         self._delay.set_params(
             enabled=fx.delay_on,
             mix=fx.delay_mix,
@@ -615,6 +658,9 @@ class PcmAirPlayer(QObject):
         )
 
     def _apply_track_fx(self, samples: np.ndarray) -> np.ndarray:
+        gain = float(self._track_gain)
+        if abs(gain - 1.0) > 1e-6:
+            samples = np.asarray(samples, dtype=np.float32) * np.float32(gain)
         samples = self._delay.process_interleaved(samples)
         return self._reverb.process_interleaved(samples)
 
@@ -1072,6 +1118,7 @@ class PcmAirPlayer(QObject):
         self._stop_pipeline(destroy_sink=False)
         self._decode_stop.clear()
         self._decode_eof_generation = None
+        self._fx_ringout = False
         self._ensure_sink()
         self._eq.reset()
         self._delay.reset()
@@ -1441,14 +1488,17 @@ class PcmAirPlayer(QObject):
         """Append track-EQ'd float to _float_out_pending (external mix path)."""
         if need_samples <= 0:
             return
+        need_samples = max(0, int(need_samples))
+        need_samples -= need_samples % _TARGET_CHANNELS
+        if need_samples <= 0:
+            return
+        if self._fx_ringout:
+            self._produce_fx_ringout(need_samples)
+            return
         if self._stem_enabled and self._stem_paths:
             hit_eof = self._drain_stem_queues()
             if hit_eof:
                 self._decode_eof_generation = int(self._generation)
-            need_samples = max(0, need_samples)
-            need_samples -= need_samples % _TARGET_CHANNELS
-            if need_samples <= 0:
-                return
             while (
                 min(
                     self._stem_pending[STEM_VOCALS].size,
@@ -1463,6 +1513,8 @@ class PcmAirPlayer(QObject):
                 wet = self._apply_track_fx(mixed)
                 wet = self._high_cut.process_interleaved(wet)
                 self._emit_wet_pcm(wet)
+                return
+            self._produce_fx_ringout(need_samples)
             return
 
         while self._float_pending.size < need_samples + 4096:
@@ -1477,7 +1529,7 @@ class PcmAirPlayer(QObject):
                 self._float_pending = np.concatenate([self._float_pending, item])
             else:
                 self._float_pending = item
-        if need_samples > 0 and self._float_pending.size > 0:
+        if self._float_pending.size > 0:
             take = min(self._float_pending.size, need_samples)
             take -= take % _TARGET_CHANNELS
             if take > 0:
@@ -1487,6 +1539,25 @@ class PcmAirPlayer(QObject):
                 wet = self._apply_track_fx(wet)
                 wet = self._high_cut.process_interleaved(wet)
                 self._emit_wet_pcm(wet)
+                return
+        self._produce_fx_ringout(need_samples)
+
+    def _produce_fx_ringout(self, need_samples: int) -> None:
+        """Feed silence through delay/reverb so tails can finish after dry EOF."""
+        need_samples = max(0, int(need_samples))
+        need_samples -= need_samples % _TARGET_CHANNELS
+        if need_samples <= 0:
+            return
+        at_eof = (
+            self._fx_ringout
+            or self._decode_eof_generation == self._generation
+        )
+        if not at_eof or not self._fx_has_tail():
+            return
+        silence = np.zeros(need_samples, dtype=np.float32)
+        wet = self._apply_track_fx(silence)
+        wet = self._high_cut.process_interleaved(wet)
+        self._emit_wet_pcm(wet, advance_position=False)
 
     def _produce_pcm(self, extra_bytes: int) -> None:
         """Append processed Int16 to byte_pending without consuming it."""
@@ -1546,7 +1617,7 @@ class PcmAirPlayer(QObject):
                 wet = self._high_cut.process_interleaved(wet)
                 self._emit_wet_pcm(wet)
 
-    def _emit_wet_pcm(self, wet: np.ndarray) -> None:
+    def _emit_wet_pcm(self, wet: np.ndarray, *, advance_position: bool = True) -> None:
         """Spectrum capture → float out (bus) or Int16 (legacy sink)."""
         frames = int(wet.size) // _TARGET_CHANNELS
         self._capture_spectrum(wet)
@@ -1557,12 +1628,14 @@ class PcmAirPlayer(QObject):
                 )
             else:
                 self._float_out_pending = wet.astype(np.float32, copy=True)
-            self._frames_played += frames
+            if advance_position:
+                self._frames_played += frames
             return
         clipped = np.clip(wet, -1.0, 1.0)
         pcm = (clipped * 32767.0).astype(np.int16)
         self._byte_pending.extend(pcm.tobytes())
-        self._frames_played += frames
+        if advance_position:
+            self._frames_played += frames
 
     def _read_audio_bytes(self, maxlen: int) -> bytes:
         if maxlen <= 0:
@@ -1640,6 +1713,8 @@ class PcmAirPlayer(QObject):
         self.decodeFinished.emit(int(generation))
 
     def _buffers_drained_for_eof(self) -> bool:
+        if self._fx_has_tail():
+            return False
         if self._external_mix:
             return (
                 self._float_out_pending.size == 0
@@ -1686,6 +1761,7 @@ class PcmAirPlayer(QObject):
         if self._playback_state != QMediaPlayer.PlaybackState.PlayingState:
             return
         self._decode_eof_generation = None
+        self._fx_ringout = False
         self._set_media_status(QMediaPlayer.MediaStatus.EndOfMedia)
         self._pos_timer.stop()
         if not self._external_mix and self._sink is not None:
