@@ -16,10 +16,12 @@ from PyQt6.QtWidgets import (
 from app.analysis_cache import load_peaks
 from app.playlist_io import (
     COLOR_ROLE,
+    DOCUMENT_BADGE,
     DURATION_ROLE,
     NOTES_ROLE,
     STEMS_ROLE,
     get_item_file_path,
+    is_item_document,
     is_item_file_missing,
     is_item_placeholder,
     normalize_notes,
@@ -577,7 +579,10 @@ class PlaylistItemDelegate(QStyledItemDelegate):
         clear = QColor(0, 0, 0, 0)
         plain_fg = self._color("text_secondary", "#c5d0dc")
         index_text = str(row + 1)
-        duration_text = format_time_ms(_duration_from_index(index))
+        document = is_item_document(item)
+        duration_text = (
+            DOCUMENT_BADGE if document else format_time_ms(_duration_from_index(index))
+        )
 
         self._draw_badge(
             painter,
@@ -605,14 +610,23 @@ class PlaylistItemDelegate(QStyledItemDelegate):
                 bg=accent_bg,
                 fg=accent_fg,
             )
-        self._draw_badge(
-            painter,
-            layout.time_rect,
-            duration_text,
-            bg=clear,
-            fg=plain_fg,
-            font=item_font,
-        )
+        if document:
+            self._draw_badge(
+                painter,
+                layout.time_rect,
+                duration_text,
+                bg=accent_bg,
+                fg=accent_fg,
+            )
+        else:
+            self._draw_badge(
+                painter,
+                layout.time_rect,
+                duration_text,
+                bg=clear,
+                fg=plain_fg,
+                font=item_font,
+            )
 
         if layout.name_rect.width() > 0 and not self._is_editing_index(widget, index):
             painter.setFont(item_font)

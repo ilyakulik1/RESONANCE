@@ -249,7 +249,11 @@ class VideoMixerController(QObject):
         script = self.window.ensure_script_panel()
         script.set_collapse_visible(True)
         script.collapseRequested.connect(self.collapse_panel)
-        self.side_tabs.addTab(script, "PDF")
+        self.side_tabs.addTab(script, "Concert script")
+        document = self.window.ensure_document_panel()
+        document.set_collapse_visible(True)
+        document.collapseRequested.connect(self.collapse_panel)
+        self.side_tabs.addTab(document, "Document")
         self.main_splitter.addWidget(self.side_tabs)
         self.main_splitter.setStretchFactor(0, 7)
         self.main_splitter.setStretchFactor(1, 3)
@@ -644,6 +648,19 @@ class VideoMixerController(QObject):
         """Ensure the mixer side has a usable width after expand/show."""
         if self.main_splitter is None or self.model.panel_collapsed:
             return
+        # Prefer absolute PDF / video-mixer width from the last drag or config.
+        saved = getattr(self.window, "_mixer_main_saved_splitter", None)
+        if isinstance(saved, list) and len(saved) == 2 and int(saved[1]) >= 280:
+            right = int(saved[1])
+            total = max(0, self.main_splitter.width())
+            if total <= 0:
+                total = max(800, sum(self.main_splitter.sizes()) or 800)
+            left = max(200, total - right)
+            applied = [left, right]
+            self.main_splitter.setSizes(applied)
+            self.model.splitter_main = applied
+            self.model.panel_width = right
+            return
         sizes = self.main_splitter.sizes()
         total = sum(sizes) if sizes else 0
         if total <= 0:
@@ -652,7 +669,9 @@ class VideoMixerController(QObject):
         if self.model.splitter_main and len(self.model.splitter_main) == 2:
             left, right = (int(self.model.splitter_main[0]), int(self.model.splitter_main[1]))
             if right >= 280 and left + right > 0:
-                self.main_splitter.setSizes([left, right])
+                # Keep the right pane width; give remaining space to the left.
+                width = max(total, self.main_splitter.width(), left + right)
+                self.main_splitter.setSizes([max(200, width - right), right])
                 return
         # Panel was hidden with ~0 width — rebuild from saved panel_width.
         if len(sizes) >= 2 and sizes[1] >= 280:
@@ -703,7 +722,15 @@ class VideoMixerController(QObject):
         self.model.splitter_main = sizes
         if len(sizes) >= 2 and sizes[1] > 0:
             self.model.panel_width = sizes[1]
+            if hasattr(self.window, "_mixer_main_saved_splitter"):
+                self.window._mixer_main_saved_splitter = [
+                    int(sizes[0]),
+                    int(sizes[1]),
+                ]
         self._schedule_save()
+        # UI layout (config.json) — remember PDF / video-mixer width across restarts.
+        if hasattr(self.window, "_schedule_mixer_main_splitter_config_save"):
+            self.window._schedule_mixer_main_splitter_config_save()
 
     def _on_panel_splitter_moved(self, *_args) -> None:
         self.panel._persist_splitters()

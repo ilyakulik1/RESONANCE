@@ -480,6 +480,16 @@ class PreviewGLWidget(MixerCanvasWidget):
         self._drag_mode: str | None = None
         self._drag_start_canvas: QPointF | None = None
         self._drag_start_transform = None
+        self._hover_cursor: Qt.CursorShape | None = None
+
+    def _set_hover_cursor(self, shape: Qt.CursorShape | None) -> None:
+        if shape == self._hover_cursor:
+            return
+        self._hover_cursor = shape
+        if shape is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(shape)
 
     def _hit_handle(self, pos: QPointF) -> str | None:
         layer = self.model.selected_layer()
@@ -551,15 +561,24 @@ class PreviewGLWidget(MixerCanvasWidget):
         cx, cy = self.widget_to_canvas(pos.x(), pos.y())
 
         if self._drag_mode is None:
-            if self._hit_handle(pos) or self._hit_layer(cx, cy):
-                self.setCursor(Qt.CursorShape.SizeAllCursor)
+            # Avoid SizeAllCursor: macOS Qt builds it as a bitmap and can SIGTRAP
+            # in QImage::toCGImage (invalid colorspace) during mouseMove.
+            if self._hit_handle(pos):
+                self._set_hover_cursor(Qt.CursorShape.SizeFDiagCursor)
+            elif self._hit_layer(cx, cy):
+                self._set_hover_cursor(Qt.CursorShape.OpenHandCursor)
             else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self._set_hover_cursor(None)
             return
 
         layer = self.model.selected_layer()
         if layer is None or self._drag_start_canvas is None or self._drag_start_transform is None:
             return
+
+        if self._drag_mode == "move":
+            self._set_hover_cursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._drag_mode.startswith("scale_"):
+            self._set_hover_cursor(Qt.CursorShape.SizeFDiagCursor)
 
         dx = cx - self._drag_start_canvas.x()
         dy = cy - self._drag_start_canvas.y()
@@ -583,3 +602,4 @@ class PreviewGLWidget(MixerCanvasWidget):
             self._drag_mode = None
             self._drag_start_canvas = None
             self._drag_start_transform = None
+            self._set_hover_cursor(None)

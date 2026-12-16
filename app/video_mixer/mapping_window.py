@@ -48,6 +48,17 @@ class MappingCanvas(OutputGLWidget):
         self._drag_corner: int | None = None
         self._drag_start: QPointF | None = None
         self._drag_corners: list[tuple[float, float]] | None = None
+        self._hover_cursor: Qt.CursorShape | None = None
+
+    def _set_hover_cursor(self, shape: Qt.CursorShape | None) -> None:
+        """Apply cursor only on change. Avoid SizeAllCursor — macOS Qt bitmap crash."""
+        if shape == self._hover_cursor:
+            return
+        self._hover_cursor = shape
+        if shape is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(shape)
 
     def _ensure_editable_corners(self) -> list[tuple[float, float]]:
         mapping = self.model.output_mapping
@@ -88,26 +99,35 @@ class MappingCanvas(OutputGLWidget):
             self._drag_corner = corner
             self._drag_start = QPointF(pos)
             self._drag_corners = list(corners)
+            self._set_hover_cursor(Qt.CursorShape.SizeFDiagCursor)
             return
         if self._hit_inside(pos):
             self._drag_mode = "move"
             self._drag_corner = None
             self._drag_start = QPointF(pos)
             self._drag_corners = list(corners)
+            self._set_hover_cursor(Qt.CursorShape.ClosedHandCursor)
             return
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         pos = event.position()
         if self._drag_mode is None:
             if self._hit_corner(pos):
-                self.setCursor(Qt.CursorShape.SizeAllCursor)
+                # SizeFDiagCursor is a native Cocoa cursor; SizeAllCursor is not
+                # and can SIGTRAP in QImage::toCGImage on macOS.
+                self._set_hover_cursor(Qt.CursorShape.SizeFDiagCursor)
             elif self._hit_inside(pos):
-                self.setCursor(Qt.CursorShape.SizeAllCursor)
+                self._set_hover_cursor(Qt.CursorShape.OpenHandCursor)
             else:
-                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self._set_hover_cursor(None)
             return
         if self._drag_start is None or self._drag_corners is None:
             return
+
+        if self._drag_mode == "move":
+            self._set_hover_cursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._drag_mode == "corner":
+            self._set_hover_cursor(Qt.CursorShape.SizeFDiagCursor)
 
         vw = float(max(1, self.width()))
         vh = float(max(1, self.height()))
@@ -132,6 +152,7 @@ class MappingCanvas(OutputGLWidget):
             self._drag_corner = None
             self._drag_start = None
             self._drag_corners = None
+            self._set_hover_cursor(None)
             self.mappingEdited.emit()
 
     def wheelEvent(self, event) -> None:

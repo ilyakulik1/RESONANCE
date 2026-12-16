@@ -100,7 +100,12 @@ QSplitter#mixerBottomSplitter::handle:vertical {
 }
 
 QSplitter#mixerBottomSplitter::handle:horizontal {
-    width: 5px;
+    width: 0px;
+}
+
+QWidget#propertiesPanel {
+    min-width: 210px;
+    max-width: 240px;
 }
 
 QFrame#sceneSlot {

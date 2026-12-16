@@ -27,9 +27,19 @@ DEFAULT_PLACEHOLDER_NAME = "New Track"
 MAX_TRACK_NOTES = 8
 MAX_NOTE_CATALOG = 40
 NOTE_LABEL_MAX = 48
+DOCUMENT_BADGE = "PDF"
 
 # Cue marks shown on a playlist row, in menu order. Custom labels follow these.
 BUILTIN_TRACK_NOTES: tuple[str, ...] = ("с точки", "с выхода")
+
+
+def is_pdf_file(file_path: str | None) -> bool:
+    return bool(file_path) and str(file_path).lower().endswith(".pdf")
+
+
+def is_item_document(item: QListWidgetItem | None) -> bool:
+    """True when the playlist row is a PDF document, not an audio track."""
+    return is_pdf_file(get_item_file_path(item))
 
 # Preset mark colors for playlist tracks (stored as #RRGGBB).
 TRACK_COLOR_PRESETS: tuple[tuple[str, str], ...] = (

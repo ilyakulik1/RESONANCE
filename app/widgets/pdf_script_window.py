@@ -180,12 +180,17 @@ class PdfPageCanvas(QWidget):
         self._drop_label = ""
         self._describe_drop = None
         self._has_document = False
+        self._document_preview = False
         self._strokes: list[ScriptStroke] = []
         self._tool = "pointer"
         self._ink_color = _INK_COLORS[0][0]
         self._ink_width = 2.8
         self._active_stroke: ScriptStroke | None = None
         self._erase_dirty = False
+
+    def set_document_preview(self, enabled: bool) -> None:
+        self._document_preview = bool(enabled)
+        self.update()
 
     def bind(self, cues: list[ScriptCue], strokes: list[ScriptStroke] | None = None) -> None:
         self._cues = cues
@@ -564,10 +569,15 @@ class PdfPageCanvas(QWidget):
             self._paint_cue(painter, cue, rect)
 
     def _paint_message(self, painter: QPainter, rect: QRectF) -> None:
-        text = self._message or (
-            "Open a PDF.\n"
-            "Drop a playlist track on the page to leave a note."
-        )
+        if self._message:
+            text = self._message
+        elif self._document_preview:
+            text = "Select a PDF from the playlist,\nor drop one here."
+        else:
+            text = (
+                "Open a PDF.\n"
+                "Drop a playlist track on the page to leave a note."
+            )
         painter.setFont(_ui_font(12))
         on_page = rect.width() > 1
         painter.setPen(
@@ -889,7 +899,8 @@ class PdfPageCanvas(QWidget):
     def dragEnterEvent(self, event):
         mime = event.mimeData()
         self._drag_pdf = _pdf_path_from_mime(mime)
-        self._drag_mime = _parse_track_mime(mime) if self._has_document else None
+        allow_cues = self._has_document and self._resolve_drop is not None
+        self._drag_mime = _parse_track_mime(mime) if allow_cues else None
         self._drop_label = self._preview_label()
         if self._drag_pdf or self._drag_mime:
             event.setDropAction(Qt.DropAction.CopyAction)
@@ -972,7 +983,7 @@ class PdfPageCanvas(QWidget):
 
 
 class PdfScriptView(QWidget):
-    """PDF pages, shared by the side tab and the floating window."""
+    """PDF pages for the concert script window, or a document preview panel."""
 
     sheetChanged = pyqtSignal(object)
     trackFocusRequested = pyqtSignal(str)
@@ -983,9 +994,10 @@ class PdfScriptView(QWidget):
     followSelectionChanged = pyqtSignal(bool)
     spaceStepChanged = pyqtSignal(bool)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, mode: str = "script"):
         super().__init__(parent)
-        self.setObjectName("scriptView")
+        self._document_mode = str(mode or "script").strip().lower() == "document"
+        self.setObjectName("documentView" if self._document_mode else "scriptView")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumWidth(0)
         self._loading = False
@@ -1035,7 +1047,10 @@ class PdfScriptView(QWidget):
         toolbar = QHBoxLayout()
         toolbar.setSpacing(6)
         self._open_btn = self._tool_button("Open", self._browse)
-        self._open_btn.setToolTip("Open a PDF. A copy is stored in the project.")
+        if self._document_mode:
+            self._open_btn.setToolTip("Open a PDF for preview.")
+        else:
+            self._open_btn.setToolTip("Open a PDF. A copy is stored in the project.")
         self._file_label = _ElidingLabel("No PDF")
         self._file_label.setObjectName("scriptFileLabel")
         self._page_label = QLabel("0 / 0")
@@ -1052,9 +1067,14 @@ class PdfScriptView(QWidget):
         self._zoom_in_btn.setToolTip("Zoom in")
         self._fit_btn = self._tool_button("Fit", self._fit_width)
         self._fit_btn.setToolTip("Fit page width")
-        self._clear_btn = self._tool_button("Clear", self._clear_page)
-        self._clear_btn.setToolTip("Remove notes on the page in view")
-        self._clear_btn.setEnabled(False)
+        if self._document_mode:
+            self._clear_btn = self._tool_button("Clear", self.clear_document)
+            self._clear_btn.setToolTip("Clear document preview")
+            self._clear_btn.setEnabled(False)
+        else:
+            self._clear_btn = self._tool_button("Clear", self._clear_page)
+            self._clear_btn.setToolTip("Remove notes on the page in view")
+            self._clear_btn.setEnabled(False)
         self._collapse_btn = QToolButton()
         self._collapse_btn.setObjectName("mixerToolBtn")
         self._collapse_btn.setText("»")
@@ -1122,25 +1142,40 @@ class PdfScriptView(QWidget):
         toolbar.addWidget(self._zoom_label)
         toolbar.addWidget(self._zoom_in_btn)
         toolbar.addWidget(self._fit_btn)
-        toolbar.addWidget(self._follow_box)
-        toolbar.addWidget(self._step_btn)
-        toolbar.addWidget(self._cue_prev_btn)
-        toolbar.addWidget(self._cue_next_btn)
+        if self._document_mode:
+            toolbar.addWidget(self._clear_btn)
+        else:
+            toolbar.addWidget(self._follow_box)
+            toolbar.addWidget(self._step_btn)
+            toolbar.addWidget(self._cue_prev_btn)
+            toolbar.addWidget(self._cue_next_btn)
         toolbar.addWidget(self._collapse_btn)
         root.addLayout(toolbar)
 
-        ink_bar = QHBoxLayout()
-        ink_bar.setContentsMargins(0, 0, 0, 0)
-        ink_bar.setSpacing(6)
-        ink_bar.addWidget(self._pointer_btn)
-        ink_bar.addWidget(self._pen_btn)
-        ink_bar.addWidget(self._highlight_btn)
-        ink_bar.addWidget(self._eraser_btn)
-        for btn in self._ink_color_buttons.values():
-            ink_bar.addWidget(btn)
-        ink_bar.addWidget(self._clear_btn)
-        ink_bar.addStretch(1)
-        root.addLayout(ink_bar)
+        if self._document_mode:
+            self._follow_box.hide()
+            self._step_btn.hide()
+            self._cue_prev_btn.hide()
+            self._cue_next_btn.hide()
+            self._pointer_btn.hide()
+            self._pen_btn.hide()
+            self._highlight_btn.hide()
+            self._eraser_btn.hide()
+            for btn in self._ink_color_buttons.values():
+                btn.hide()
+        else:
+            ink_bar = QHBoxLayout()
+            ink_bar.setContentsMargins(0, 0, 0, 0)
+            ink_bar.setSpacing(6)
+            ink_bar.addWidget(self._pointer_btn)
+            ink_bar.addWidget(self._pen_btn)
+            ink_bar.addWidget(self._highlight_btn)
+            ink_bar.addWidget(self._eraser_btn)
+            for btn in self._ink_color_buttons.values():
+                ink_bar.addWidget(btn)
+            ink_bar.addWidget(self._clear_btn)
+            ink_bar.addStretch(1)
+            root.addLayout(ink_bar)
 
         self._scroll = QScrollArea()
         self._scroll.setObjectName("scriptScroll")
@@ -1157,6 +1192,8 @@ class PdfScriptView(QWidget):
         )
         self._scroll.viewport().setPalette(viewport_palette)
         self._canvas = PdfPageCanvas()
+        if self._document_mode:
+            self._canvas.set_document_preview(True)
         self._canvas.edited.connect(self._on_canvas_edited)
         self._canvas.trackFocusRequested.connect(self._on_canvas_track_focus)
         self._canvas.cueInspectRequested.connect(self.cueInspectRequested.emit)
@@ -1169,10 +1206,15 @@ class PdfScriptView(QWidget):
         self._scroll.verticalScrollBar().valueChanged.connect(self._on_view_scrolled)
         root.addWidget(self._scroll, 1)
 
-        self._hint = QLabel(
-            "Click a line to load that track. Double-click it for EQ, reverb, and delay. "
-            "Pen / Hi draw notes on the page."
-        )
+        if self._document_mode:
+            self._hint = QLabel(
+                "Select a PDF from the playlist, or drop one here for preview."
+            )
+        else:
+            self._hint = QLabel(
+                "Click a line to load that track. Double-click it for EQ, reverb, and delay. "
+                "Pen / Hi draw notes on the page."
+            )
         self._hint.setObjectName("sectionLabel")
         self._hint.setWordWrap(True)
         root.addWidget(self._hint)
@@ -1184,6 +1226,9 @@ class PdfScriptView(QWidget):
         self._page_save.setSingleShot(True)
         self._page_save.timeout.connect(self._emit)
         self._sync_nav()
+
+    def is_document_mode(self) -> bool:
+        return self._document_mode
 
     def cue_step_buttons(self) -> tuple[QPushButton, QPushButton]:
         return self._cue_prev_btn, self._cue_next_btn
@@ -1319,7 +1364,11 @@ class PdfScriptView(QWidget):
     def set_services(self, *, track_info, resolve_drop, import_pdf, describe_drop=None) -> None:
         self._track_info = track_info
         self._import_pdf = import_pdf
-        self._canvas.set_services(track_info, resolve_drop, describe_drop)
+        if self._document_mode:
+            # Preview only — no playlist cue marks on the page.
+            self._canvas.set_services(None, None, None)
+        else:
+            self._canvas.set_services(track_info, resolve_drop, describe_drop)
 
     def set_state(self, state: dict | None) -> None:
         self._loading = True
@@ -1381,18 +1430,21 @@ class PdfScriptView(QWidget):
     def refresh_marks(self) -> None:
         self._canvas.refresh()
 
-    def open_pdf_path(self, path: str) -> None:
+    def open_pdf_path(self, path: str, *, quiet: bool = False) -> None:
+        title = "PDF Preview" if self._document_mode else "PDF Script"
         if not path or not os.path.isfile(path) or not path.lower().endswith(".pdf"):
-            QMessageBox.warning(self, "PDF Script", "Choose a PDF file.")
+            if not quiet:
+                QMessageBox.warning(self, title, "Choose a PDF file.")
             return
         same = self._same_file(path)
         imported = path
-        if self._import_pdf is not None:
+        if self._import_pdf is not None and not self._document_mode:
             imported = self._import_pdf(path) or ""
             if not imported:
-                QMessageBox.warning(
-                    self, "PDF Script", "Could not copy the PDF into the project."
-                )
+                if not quiet:
+                    QMessageBox.warning(
+                        self, title, "Could not copy the PDF into the project."
+                    )
                 return
         previous = self._pdf_path
         previous_page = self._page
@@ -1403,13 +1455,32 @@ class PdfScriptView(QWidget):
             self._update_file_label()
             if previous and os.path.isfile(previous):
                 self._load_pdf_file(previous)
-            QMessageBox.warning(self, "PDF Script", "Could not open that PDF.")
+            if not quiet:
+                QMessageBox.warning(self, title, "Could not open that PDF.")
             return
-        if not same and not previous:
+        if not same:
             self._page = 0
         self._update_file_label()
         self._show_page()
         self._emit()
+
+    def clear_document(self) -> None:
+        """Unload the preview PDF without touching the concert script sheet."""
+        if not self._document_mode:
+            return
+        self._loading = True
+        try:
+            self._pdf_path = ""
+            self._page = 0
+            self._close_pdf_document()
+            self._watch_pdf_path("")
+            self._reset_pages()
+            self._canvas.set_has_document(False)
+            self._canvas.set_message("")
+            self._sync_nav()
+        finally:
+            self._loading = False
+        self._update_file_label()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2080,6 +2151,18 @@ class PdfScriptView(QWidget):
         self._fit_btn.setEnabled(has_pages)
         current = (self._page + 1) if has_pages else 0
         self._page_label.setText(f"{current} / {count}")
+        if self._document_mode:
+            self._clear_btn.setEnabled(bool(self._pdf_path))
+            if not self._pdf_path:
+                hint = "Select a PDF from the playlist, or drop one here for preview."
+            elif has_pages:
+                hint = "Document preview. Scroll the pages · Ctrl+scroll to zoom."
+            else:
+                hint = "Could not show this PDF."
+            self._hint.setText(hint)
+            self._update_file_label()
+            self._sync_zoom_label()
+            return
         on_page = sum(1 for cue in self._cues if cue.page == self._page)
         ink_on_page = sum(1 for stroke in self._strokes if stroke.page == self._page)
         self._clear_btn.setEnabled(on_page > 0 or ink_on_page > 0)
@@ -2113,21 +2196,25 @@ class PdfScriptView(QWidget):
             name = Path(self._pdf_path).name
             self._file_label.setText(name)
             self._file_label.setToolTip(self._pdf_path)
-            title = f"PDF — {name}"
+            title = (
+                f"Document — {name}"
+                if self._document_mode
+                else f"PDF — {name}"
+            )
         else:
             self._file_label.setText("No PDF")
             self._file_label.setToolTip("")
-            title = "PDF"
+            title = "Document" if self._document_mode else "PDF"
         self.chromeChanged.emit(title)
 
     def _emit(self) -> None:
-        if self._loading:
+        if self._loading or self._document_mode:
             return
         self.sheetChanged.emit(self.state())
 
 
 class PdfScriptWindow(QMainWindow):
-    """Floating copy of the PDF view."""
+    """Optional floating copy of the concert script."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2137,7 +2224,7 @@ class PdfScriptWindow(QMainWindow):
         self.view = PdfScriptView(self)
         self.setCentralWidget(self.view)
         self.view.chromeChanged.connect(self.setWindowTitle)
-        self.setWindowTitle("PDF")
+        self.setWindowTitle("PDF — Concert script")
         self._decks: PdfDeckOverlay | None = None
 
     def attach_decks(self, player) -> None:

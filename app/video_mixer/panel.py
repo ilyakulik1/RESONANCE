@@ -440,22 +440,38 @@ class VideoMixerPanel(QWidget):
         layers_col.addWidget(self.layer_list, 1)
 
         props_panel = QWidget()
+        props_panel.setObjectName("propertiesPanel")
+        props_panel.setMinimumWidth(210)
+        props_panel.setMaximumWidth(240)
+        props_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         props_col = QVBoxLayout(props_panel)
         props_col.setContentsMargins(0, 0, 0, 0)
         props_col.setSpacing(4)
         props_col.addWidget(SectionHeader("PROPERTIES"))
         props_frame = QFrame()
         props_frame.setObjectName("propertiesFrame")
-        props_layout = QVBoxLayout(props_frame)
-        props_layout.setContentsMargins(6, 6, 6, 6)
-        props_layout.setSpacing(4)
+        props_grid = QGridLayout(props_frame)
+        props_grid.setContentsMargins(6, 6, 6, 6)
+        props_grid.setHorizontalSpacing(4)
+        props_grid.setVerticalSpacing(4)
+        # Fixed columns so labels/axes/steppers stay put when the panel resizes.
+        props_grid.setColumnMinimumWidth(0, 56)
+        props_grid.setColumnMinimumWidth(1, 12)
+        props_grid.setColumnStretch(0, 0)
+        props_grid.setColumnStretch(1, 0)
+        props_grid.setColumnStretch(2, 0)
+        props_grid.setColumnStretch(3, 1)
+        self._props_grid = props_grid
+        self._props_row = 0
 
-        fit_row = QHBoxLayout()
-        fit_row.setSpacing(4)
         fit_label = QLabel("Fit")
         fit_label.setObjectName("propTitle")
         fit_label.setFixedWidth(56)
-        fit_row.addWidget(fit_label)
+        props_grid.addWidget(fit_label, self._props_row, 0)
+        fit_btns = QWidget()
+        fit_row = QHBoxLayout(fit_btns)
+        fit_row.setContentsMargins(0, 0, 0, 0)
+        fit_row.setSpacing(4)
         self.btn_fit_w = QToolButton()
         self.btn_fit_w.setObjectName("mixerToolBtn")
         self.btn_fit_w.setText("W")
@@ -475,63 +491,66 @@ class VideoMixerPanel(QWidget):
         fit_row.addWidget(self.btn_fit_h)
         fit_row.addWidget(self.btn_fit_full)
         fit_row.addStretch(1)
-        props_layout.addLayout(fit_row)
+        props_grid.addWidget(fit_btns, self._props_row, 2, 1, 2)
+        self._props_row += 1
 
-        self.pos_x = self._prop_row(props_layout, "Position", "X", -99999, 99999, 0, 1.0, 1)
-        self.pos_y = self._prop_row(props_layout, None, "Y", -99999, 99999, 0, 1.0, 1)
-        self.rot = self._prop_row(props_layout, "Rotation", "", -3600, 3600, 0, 1.0, 1)
-        self.scale_x = self._prop_row(props_layout, "Scale", "X", 0.01, 100, 1.0, 0.1, 2)
-        self.scale_y = self._prop_row(props_layout, None, "Y", 0.01, 100, 1.0, 0.1, 2)
-        self.anchor_x = self._prop_row(props_layout, "Anchor", "X", 0, 1, 0.5, 0.05, 2)
-        self.anchor_y = self._prop_row(props_layout, None, "Y", 0, 1, 0.5, 0.05, 2)
+        self.pos_x = self._prop_row("Position", "X", -99999, 99999, 0, 1.0, 1)
+        self.pos_y = self._prop_row(None, "Y", -99999, 99999, 0, 1.0, 1)
+        self.rot = self._prop_row("Rotation", "", -3600, 3600, 0, 1.0, 1)
+        self.scale_x = self._prop_row("Scale", "X", 0.01, 100, 1.0, 0.1, 2)
+        self.scale_y = self._prop_row(None, "Y", 0.01, 100, 1.0, 0.1, 2)
+        self.anchor_x = self._prop_row("Anchor", "X", 0, 1, 0.5, 0.05, 2)
+        self.anchor_y = self._prop_row(None, "Y", 0, 1, 0.5, 0.05, 2)
 
-        # Video-only controls (hidden for images)
+        # Video-only controls (hidden for images) — same fixed columns.
         self.video_props = QWidget()
-        video_col = QVBoxLayout(self.video_props)
-        video_col.setContentsMargins(0, 0, 0, 0)
-        video_col.setSpacing(4)
+        video_grid = QGridLayout(self.video_props)
+        video_grid.setContentsMargins(0, 0, 0, 0)
+        video_grid.setHorizontalSpacing(4)
+        video_grid.setVerticalSpacing(4)
+        video_grid.setColumnMinimumWidth(0, 56)
+        video_grid.setColumnMinimumWidth(1, 12)
+        video_grid.setColumnStretch(0, 0)
+        video_grid.setColumnStretch(1, 0)
+        video_grid.setColumnStretch(2, 0)
+        video_grid.setColumnStretch(3, 1)
 
         self.playback_group = SegmentButtonGroup([("loop", "LOOP"), ("stop", "STOP")])
-        video_col.addWidget(self.playback_group)
+        video_grid.addWidget(self.playback_group, 0, 0, 1, 4)
 
-        main_seek_row = QHBoxLayout()
-        main_seek_row.setSpacing(4)
         main_seek_label = QLabel("On Main")
         main_seek_label.setObjectName("propTitle")
         main_seek_label.setFixedWidth(56)
         main_seek_label.setToolTip("When scene goes to Main Screen")
-        main_seek_row.addWidget(main_seek_label)
+        video_grid.addWidget(main_seek_label, 1, 0)
         self.main_seek_group = SegmentButtonGroup([("start", "START"), ("current", "CUR")])
         self.main_seek_group.setToolTip("Play from start or keep current position on Main")
-        main_seek_row.addWidget(self.main_seek_group, 1)
-        video_col.addLayout(main_seek_row)
+        video_grid.addWidget(self.main_seek_group, 1, 2, 1, 2)
 
-        loop_tr_row = QHBoxLayout()
-        loop_tr_row.setSpacing(4)
         loop_tr_label = QLabel("Loop")
         loop_tr_label.setObjectName("propTitle")
         loop_tr_label.setFixedWidth(56)
         loop_tr_label.setToolTip("Transition when looping back to start")
-        loop_tr_row.addWidget(loop_tr_label)
+        video_grid.addWidget(loop_tr_label, 2, 0)
         self.loop_transition_group = SegmentButtonGroup([("cut", "CUT"), ("fade", "FADE")])
         self.loop_transition_group.setToolTip("Hard cut or fade on loop wrap")
-        loop_tr_row.addWidget(self.loop_transition_group, 1)
-        video_col.addLayout(loop_tr_row)
+        video_grid.addWidget(self.loop_transition_group, 2, 2, 1, 2)
 
-        loop_fade_row = QHBoxLayout()
-        loop_fade_row.setSpacing(4)
         loop_fade_label = QLabel("Loop ms")
         loop_fade_label.setObjectName("propTitle")
         loop_fade_label.setFixedWidth(56)
-        loop_fade_row.addWidget(loop_fade_label)
+        video_grid.addWidget(loop_fade_label, 3, 0)
         self.loop_fade_ms = FloatValueStepper(
             self, 0, 10000, 400, step=50, decimals=0, value_width=64
         )
         self.loop_fade_ms.setToolTip("Loop fade duration in milliseconds")
-        loop_fade_row.addWidget(self.loop_fade_ms, 1)
-        video_col.addLayout(loop_fade_row)
+        self.loop_fade_ms.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        video_grid.addWidget(self.loop_fade_ms, 3, 2)
 
-        seek_row = QHBoxLayout()
+        seek_row = QWidget()
+        seek_layout = QHBoxLayout(seek_row)
+        seek_layout.setContentsMargins(0, 0, 0, 0)
+        seek_layout.setSpacing(4)
         self.time_current = QLabel("0:00")
         self.time_current.setObjectName("mixerTimeLabel")
         self.time_total = QLabel("0:00")
@@ -539,19 +558,21 @@ class VideoMixerPanel(QWidget):
         self.seek_slider = QSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setObjectName("mixerSeek")
         self.seek_slider.setRange(0, 0)
-        seek_row.addWidget(self.time_current)
-        seek_row.addWidget(self.seek_slider, 1)
-        seek_row.addWidget(self.time_total)
-        video_col.addLayout(seek_row)
+        seek_layout.addWidget(self.time_current)
+        seek_layout.addWidget(self.seek_slider, 1)
+        seek_layout.addWidget(self.time_total)
+        video_grid.addWidget(seek_row, 4, 0, 1, 4)
 
-        props_layout.addWidget(self.video_props)
-        props_layout.addStretch(1)
+        props_grid.addWidget(self.video_props, self._props_row, 0, 1, 4)
+        self._props_row += 1
+        props_grid.setRowStretch(self._props_row, 1)
 
         props_scroll = QScrollArea()
         props_scroll.setObjectName("propertiesScroll")
         props_scroll.setWidgetResizable(True)
         props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        props_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        # Always-on bar keeps content width stable (no control flicker).
+        props_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         props_scroll.setFrameShape(QFrame.Shape.NoFrame)
         props_scroll.setWidget(props_frame)
         props_col.addWidget(props_scroll, 1)
@@ -561,8 +582,14 @@ class VideoMixerPanel(QWidget):
         self.bottom_splitter.setChildrenCollapsible(False)
         self.bottom_splitter.addWidget(layers_panel)
         self.bottom_splitter.addWidget(props_panel)
+        # Layers absorb width changes; properties stays fixed so controls don't float.
         self.bottom_splitter.setStretchFactor(0, 1)
-        self.bottom_splitter.setStretchFactor(1, 1)
+        self.bottom_splitter.setStretchFactor(1, 0)
+        self.bottom_splitter.setHandleWidth(0)
+        handle = self.bottom_splitter.handle(1)
+        if handle is not None:
+            handle.setEnabled(False)
+            handle.setCursor(Qt.CursorShape.ArrowCursor)
 
         self.panel_splitter = QSplitter(Qt.Orientation.Vertical)
         self.panel_splitter.setObjectName("mixerPanelSplitter")
@@ -628,8 +655,13 @@ class VideoMixerPanel(QWidget):
     def _restore_splitters(self) -> None:
         if self.model.splitter_panel and len(self.model.splitter_panel) == 3:
             self.panel_splitter.setSizes(self.model.splitter_panel)
+        # Properties pane width is fixed; layers take the rest.
+        props_w = 220
+        total = max(self.bottom_splitter.width(), props_w + 120)
         if self.model.splitter_bottom and len(self.model.splitter_bottom) == 2:
-            self.bottom_splitter.setSizes(self.model.splitter_bottom)
+            saved_props = max(210, int(self.model.splitter_bottom[1]))
+            props_w = min(saved_props, max(210, total - 120))
+        self.bottom_splitter.setSizes([max(120, total - props_w), props_w])
 
     def _on_layers_reordered(self, layer_ids: list) -> None:
         if not layer_ids:
@@ -662,7 +694,6 @@ class VideoMixerPanel(QWidget):
 
     def _prop_row(
         self,
-        parent_layout: QVBoxLayout,
         title: str | None,
         axis: str,
         minimum: float,
@@ -671,20 +702,17 @@ class VideoMixerPanel(QWidget):
         step: float,
         decimals: int,
     ) -> FloatValueStepper:
-        row = QHBoxLayout()
-        row.setSpacing(4)
+        row = self._props_row
         if title:
             title_label = QLabel(title)
             title_label.setObjectName("propTitle")
             title_label.setFixedWidth(56)
-            row.addWidget(title_label)
-        else:
-            row.addSpacing(56)
+            self._props_grid.addWidget(title_label, row, 0)
         if axis:
             axis_label = QLabel(axis)
             axis_label.setObjectName("propAxis")
             axis_label.setFixedWidth(12)
-            row.addWidget(axis_label)
+            self._props_grid.addWidget(axis_label, row, 1)
         stepper = FloatValueStepper(
             self,
             minimum,
@@ -694,8 +722,9 @@ class VideoMixerPanel(QWidget):
             decimals=decimals,
             value_width=64,
         )
-        row.addWidget(stepper, 1)
-        parent_layout.addLayout(row)
+        stepper.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._props_grid.addWidget(stepper, row, 2)
+        self._props_row = row + 1
         return stepper
 
     def _wire_property_signals(self) -> None:

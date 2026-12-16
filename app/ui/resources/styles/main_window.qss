@@ -255,6 +255,16 @@ QFrame#playlistSection {
     background-color: {{colors.bg_primary}};
 }
 
+QSplitter#playlistMixerSplitter::handle,
+QSplitter#audioBrowserSplitter::handle {
+    background-color: {{colors.bg_control}};
+}
+
+QSplitter#playlistMixerSplitter::handle:horizontal,
+QSplitter#audioBrowserSplitter::handle:horizontal {
+    width: 5px;
+}
+
 QFrame#playlistPanel {
     background-color: {{colors.bg_primary}};
 }

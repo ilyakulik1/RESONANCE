@@ -108,6 +108,8 @@ from app.playlist_io import (
     get_item_mixer_scene_id,
     get_item_notes,
     get_item_track_id,
+    is_item_document,
+    is_pdf_file,
     is_track_instance_id,
     item_has_stems,
     item_to_snapshot,
@@ -213,6 +215,7 @@ class AudioPlayer(QMainWindow):
         self._master_eq_window: MasterEqWindow | None = None
         self._script_window: PdfScriptWindow | None = None
         self._script_panel: PdfScriptView | None = None
+        self._document_panel: PdfScriptView | None = None
         self._script_sheet: dict | None = None
         self._script_ids_minted = False
         self._script_follow_selection = True
@@ -363,6 +366,8 @@ class AudioPlayer(QMainWindow):
         self._browser_pending_playback_token = 0
         self._browser_collapsed = False
         self._browser_saved_splitter: list[int] | None = None
+        self._playlist_mixer_saved_splitter: list[int] | None = None
+        self._mixer_main_saved_splitter: list[int] | None = None
         self._properties_collapsed = False
         self._config_ready = False
         self._restoring_config = False
@@ -2166,7 +2171,7 @@ class AudioPlayer(QMainWindow):
             assigned = False
             for url in event.mimeData().urls():
                 file_path = url.toLocalFile()
-                if is_audio_file(file_path):
+                if is_audio_file(file_path) or is_pdf_file(file_path):
                     if target_playlist.assign_file_to_item(target_item, file_path):
                         assigned = True
                     break
@@ -2183,7 +2188,7 @@ class AudioPlayer(QMainWindow):
         target_playlist._clear_drop_indicator()
         for url in event.mimeData().urls():
             file_path = url.toLocalFile()
-            if is_audio_file(file_path):
+            if is_audio_file(file_path) or is_pdf_file(file_path):
                 target_playlist.add_file(file_path, row=insert_row)
                 insert_row += 1
         self.refresh_playlist_footer(target_playlist)
@@ -2193,6 +2198,122 @@ class AudioPlayer(QMainWindow):
         MainWindowUi().setup_ui(self)
         self._setup_audio_mixer_panel()
         self._setup_audio_fx_window()
+        self._setup_playlist_mixer_splitter()
+
+    def _setup_playlist_mixer_splitter(self) -> None:
+        splitter = getattr(self, "playlist_mixer_splitter", None)
+        if splitter is None:
+            return
+        splitter.splitterMoved.connect(self._on_playlist_mixer_splitter_moved)
+        if not hasattr(self, "_playlist_mixer_splitter_save_timer"):
+            self._playlist_mixer_splitter_save_timer = QTimer(self)
+            self._playlist_mixer_splitter_save_timer.setSingleShot(True)
+            self._playlist_mixer_splitter_save_timer.timeout.connect(
+                self._save_playlist_mixer_splitter_sizes
+            )
+
+    def _on_playlist_mixer_splitter_moved(self, *_args) -> None:
+        if self._restoring_config or self._shutting_down:
+            return
+        self._capture_playlist_mixer_splitter_sizes()
+        timer = getattr(self, "_playlist_mixer_splitter_save_timer", None)
+        if timer is not None:
+            timer.start(300)
+
+    def _playlist_mixer_splitter_widget_count(self) -> int:
+        # playlist0, audio mixer, playlist1, playlist2, …
+        return MAX_PLAYLISTS + 1
+
+    def _capture_playlist_mixer_splitter_sizes(self) -> None:
+        splitter = getattr(self, "playlist_mixer_splitter", None)
+        if splitter is None:
+            return
+        sizes = [int(value) for value in splitter.sizes()]
+        expected = self._playlist_mixer_splitter_widget_count()
+        if len(sizes) != expected or sum(sizes) <= 0:
+            return
+        # Keep last known widths for currently hidden panes so restore stays stable.
+        previous = self._playlist_mixer_saved_splitter
+        if isinstance(previous, list) and len(previous) == expected:
+            merged: list[int] = []
+            for index, size in enumerate(sizes):
+                widget = splitter.widget(index)
+                if widget is not None and not widget.isVisibleTo(splitter):
+                    merged.append(max(160, int(previous[index])))
+                else:
+                    merged.append(
+                        max(160, size)
+                        if size > 0
+                        else max(160, int(previous[index]))
+                    )
+            sizes = merged
+        self._playlist_mixer_saved_splitter = sizes
+
+    def _save_playlist_mixer_splitter_sizes(self) -> None:
+        self._capture_playlist_mixer_splitter_sizes()
+        if self._config_ready and not self._restoring_config and not self._shutting_down:
+            self.save_config()
+
+    def _restore_playlist_mixer_splitter_sizes(self, sizes: list[int] | None = None) -> None:
+        splitter = getattr(self, "playlist_mixer_splitter", None)
+        if splitter is None:
+            return
+        expected = self._playlist_mixer_splitter_widget_count()
+        raw = sizes if sizes is not None else self._playlist_mixer_saved_splitter
+        if not (isinstance(raw, list) and len(raw) == expected):
+            return
+        applied = [max(160, int(value)) for value in raw]
+        self._playlist_mixer_saved_splitter = applied
+        splitter.setSizes(applied)
+
+    def _capture_mixer_main_splitter_sizes(self) -> None:
+        mixer = getattr(self, "video_mixer", None)
+        if mixer is None or mixer.main_splitter is None:
+            return
+        if mixer.model.panel_collapsed:
+            if mixer.model.splitter_main and len(mixer.model.splitter_main) == 2:
+                self._mixer_main_saved_splitter = [
+                    int(mixer.model.splitter_main[0]),
+                    int(mixer.model.splitter_main[1]),
+                ]
+            return
+        sizes = mixer.main_splitter.sizes()
+        if len(sizes) == 2 and sizes[1] > 0:
+            self._mixer_main_saved_splitter = [int(sizes[0]), int(sizes[1])]
+            mixer.model.splitter_main = list(self._mixer_main_saved_splitter)
+            mixer.model.panel_width = int(sizes[1])
+
+    def _schedule_mixer_main_splitter_config_save(self) -> None:
+        if self._restoring_config or self._shutting_down or not self._config_ready:
+            return
+        if not hasattr(self, "_mixer_main_splitter_save_timer"):
+            self._mixer_main_splitter_save_timer = QTimer(self)
+            self._mixer_main_splitter_save_timer.setSingleShot(True)
+            self._mixer_main_splitter_save_timer.timeout.connect(self.save_config)
+        self._mixer_main_splitter_save_timer.start(400)
+
+    def _restore_mixer_main_splitter_sizes(self, sizes: list[int] | None = None) -> None:
+        """Re-apply PDF / video-mixer side width after window geometry settles."""
+        mixer = getattr(self, "video_mixer", None)
+        if mixer is None or mixer.main_splitter is None or mixer.model.panel_collapsed:
+            return
+        raw = sizes if sizes is not None else self._mixer_main_saved_splitter
+        if not (isinstance(raw, list) and len(raw) == 2):
+            if mixer.model.splitter_main and len(mixer.model.splitter_main) == 2:
+                raw = list(mixer.model.splitter_main)
+            else:
+                return
+        right = max(280, int(raw[1]))
+        total = max(0, mixer.main_splitter.width())
+        if total <= 0:
+            QTimer.singleShot(0, lambda: self._restore_mixer_main_splitter_sizes(raw))
+            return
+        left = max(200, total - right)
+        applied = [left, right]
+        mixer.main_splitter.setSizes(applied)
+        mixer.model.splitter_main = applied
+        mixer.model.panel_width = right
+        self._mixer_main_saved_splitter = applied
 
     def _setup_audio_mixer_panel(self) -> None:
         panel = getattr(self, "audio_mixer_panel", None)
@@ -2295,6 +2416,10 @@ class AudioPlayer(QMainWindow):
         if panel is None:
             return
         panel.setVisible(bool(visible))
+        if visible:
+            QTimer.singleShot(0, self._restore_playlist_mixer_splitter_sizes)
+        else:
+            self._capture_playlist_mixer_splitter_sizes()
         self._sync_audio_fx_chrome()
         self._save_audio_fx_config()
 
@@ -2592,11 +2717,22 @@ class AudioPlayer(QMainWindow):
         view.set_state(self._script_sheet)
 
     def ensure_script_panel(self) -> PdfScriptView:
-        """PDF tab beside the video mixer. Same document as the floating window."""
+        """Docked concert-script PDF (scenario for the whole show)."""
         if self._script_panel is None:
-            self._script_panel = PdfScriptView(self)
+            self._script_panel = PdfScriptView(self, mode="script")
             self._wire_script_view(self._script_panel)
         return self._script_panel
+
+    def ensure_document_panel(self) -> PdfScriptView:
+        """Docked playlist-document preview tab."""
+        if self._document_panel is None:
+            self._document_panel = PdfScriptView(self, mode="document")
+            self._document_panel.set_services(
+                track_info=None,
+                resolve_drop=None,
+                import_pdf=None,
+            )
+        return self._document_panel
 
     def _ensure_script_window(self) -> PdfScriptWindow:
         if self._script_window is None:
@@ -2606,12 +2742,35 @@ class AudioPlayer(QMainWindow):
         return self._script_window
 
     def _script_views(self) -> list[PdfScriptView]:
+        """Concert-script views (docked panel + optional floating window)."""
         views: list[PdfScriptView] = []
         if self._script_panel is not None:
             views.append(self._script_panel)
         if self._script_window is not None:
             views.append(self._script_window.view)
         return views
+
+    def _show_playlist_document(self, item) -> None:
+        """Open a playlist PDF in the Document side tab."""
+        if item is None or not is_item_document(item):
+            return
+        path = get_item_file_path(item)
+        if not path or not os.path.isfile(path):
+            return
+        panel = self.ensure_document_panel()
+        panel.open_pdf_path(path, quiet=True)
+        mixer = getattr(self, "video_mixer", None)
+        if mixer is None:
+            return
+        if getattr(mixer.model, "panel_collapsed", False):
+            expand = getattr(mixer, "expand_panel", None)
+            if callable(expand):
+                expand()
+        tabs = getattr(mixer, "side_tabs", None)
+        if tabs is not None:
+            index = tabs.indexOf(panel)
+            if index >= 0:
+                tabs.setCurrentIndex(index)
 
     def _sync_script_views(self, source) -> None:
         for view in self._script_views():
@@ -2768,7 +2927,7 @@ class AudioPlayer(QMainWindow):
         panel = getattr(self, "_script_panel", None)
         if window is not None and window.isVisible() and window.isActiveWindow():
             return window.view
-        if panel is not None and panel.isVisible() and panel.window().isActiveWindow():
+        if panel is not None and panel.isVisible():
             return panel
         if window is not None and window.isVisible():
             return window.view
@@ -3991,6 +4150,8 @@ class AudioPlayer(QMainWindow):
         """Queue waveform and loudness analysis when a track is added."""
         if item is None or not file_path or not os.path.isfile(file_path):
             return
+        if is_pdf_file(file_path) or not is_audio_file(file_path):
+            return
         if not hasattr(self, "file_analyzer"):
             return
         self.file_analyzer.analyze_item(item, file_path, force=False)
@@ -4019,6 +4180,9 @@ class AudioPlayer(QMainWindow):
         file_path = playlist.file_path_at(playlist.currentRow())
         if not file_path or is_item_placeholder(item):
             QMessageBox.warning(self, "Analyze", "Selected track has no file yet.")
+            return
+        if is_item_document(item) or is_pdf_file(file_path):
+            QMessageBox.information(self, "Analyze", "PDF documents are not analyzed.")
             return
         self.file_analyzer.analyze_item(item, file_path, force=True)
 
@@ -4433,8 +4597,10 @@ class AudioPlayer(QMainWindow):
         if count is None:
             return
         self._pending_playlist_columns = None
+        self._capture_playlist_mixer_splitter_sizes()
         for i, panel in enumerate(self.playlist_panels):
             panel.setVisible(i < count)
+        QTimer.singleShot(0, self._restore_playlist_mixer_splitter_sizes)
         if not hasattr(self, "duration_prober"):
             return
         for playlist in self.get_visible_playlists():
@@ -4451,9 +4617,16 @@ class AudioPlayer(QMainWindow):
                 playlist.clearSelection()
                 playlist.blockSignals(False)
         self._retain_playlist_keyboard_focus(playlist_num)
-        self.load_preview_track(playlist_num, item)
+        if is_item_document(item):
+            self._clear_preview_deck()
+            self._preview_playlist_num = playlist_num
+            self._preview_item = item
+            self._preview_file_path = get_item_file_path(item)
+            self._show_playlist_document(item)
+        else:
+            self.load_preview_track(playlist_num, item)
+            self._reveal_script_note(item)
         self._retain_playlist_keyboard_focus(playlist_num)
-        self._reveal_script_note(item)
 
     def _cue_mixer_scene_for_item(self, item, *, hold: bool = False) -> None:
         scene_id = get_item_mixer_scene_id(item)
@@ -5434,7 +5607,8 @@ class AudioPlayer(QMainWindow):
         self._view_script_act = QAction("PDF Window", self)
         self._view_script_act.setCheckable(True)
         self._view_script_act.setToolTip(
-            "Open the PDF in its own window. The same pages are on the PDF tab beside the mixer."
+            "Optional floating copy of the concert script. "
+            "Docked tabs: Concert script and Document."
         )
         self._view_script_act.toggled.connect(self._on_view_script_toggled)
         menu.addAction(self._view_script_act)
@@ -7514,6 +7688,30 @@ class AudioPlayer(QMainWindow):
                 self._browser_saved_splitter = sizes
                 self.audio_browser_splitter.setSizes(sizes)
 
+            playlist_splitter = config.get("playlist_mixer_splitter")
+            if isinstance(playlist_splitter, list) and playlist_splitter:
+                try:
+                    self._playlist_mixer_saved_splitter = [
+                        int(value) for value in playlist_splitter
+                    ]
+                except (TypeError, ValueError):
+                    self._playlist_mixer_saved_splitter = None
+                self._restore_playlist_mixer_splitter_sizes()
+
+            main_splitter = config.get("mixer_main_splitter")
+            if isinstance(main_splitter, list) and len(main_splitter) == 2:
+                try:
+                    self._mixer_main_saved_splitter = [
+                        int(main_splitter[0]),
+                        int(main_splitter[1]),
+                    ]
+                except (TypeError, ValueError):
+                    self._mixer_main_saved_splitter = None
+            elif hasattr(self, "video_mixer") and self.video_mixer is not None:
+                saved = self.video_mixer.model.splitter_main
+                if isinstance(saved, list) and len(saved) == 2:
+                    self._mixer_main_saved_splitter = [int(saved[0]), int(saved[1])]
+
             self._browser_collapsed = bool(config.get("browser_collapsed", False))
             self._apply_browser_collapsed_state(self._browser_collapsed)
 
@@ -7570,6 +7768,10 @@ class AudioPlayer(QMainWindow):
             self._restore_audio_fx_window(config)
             self._sync_audio_fx_chrome()
             self._sync_mode_readout()
+            # Window geometry changes stretch factors — re-apply absolute widths.
+            QTimer.singleShot(0, self._restore_playlist_mixer_splitter_sizes)
+            QTimer.singleShot(0, self._restore_mixer_main_splitter_sizes)
+            QTimer.singleShot(50, self._restore_mixer_main_splitter_sizes)
         except Exception as e:
             print(f"Error loading config: {e}")
         finally:
@@ -7672,6 +7874,14 @@ class AudioPlayer(QMainWindow):
                 config["audio_browser_splitter"] = self._browser_saved_splitter
             else:
                 config["audio_browser_splitter"] = self.audio_browser_splitter.sizes()
+
+        self._capture_playlist_mixer_splitter_sizes()
+        if self._playlist_mixer_saved_splitter:
+            config["playlist_mixer_splitter"] = list(self._playlist_mixer_saved_splitter)
+
+        self._capture_mixer_main_splitter_sizes()
+        if self._mixer_main_saved_splitter:
+            config["mixer_main_splitter"] = list(self._mixer_main_saved_splitter)
 
         eq = getattr(self, "eq_window", None)
         if eq is not None:
@@ -8047,6 +8257,15 @@ class AudioPlayer(QMainWindow):
             return
 
         file_path = get_item_file_path(item)
+        if is_item_document(item) or is_pdf_file(file_path):
+            self._clear_preview_deck()
+            self._preview_playlist_num = playlist_num
+            self._preview_item = item
+            self._preview_file_path = file_path
+            self.preview_track_info.setText(self.get_track_display_name(item, file_path))
+            self._show_playlist_document(item)
+            return
+
         if not file_path or not os.path.isfile(file_path):
             self._preview_playlist_num = playlist_num
             self._preview_item = item
@@ -8465,6 +8684,9 @@ class AudioPlayer(QMainWindow):
         if not self._preview_file_path or not self._preview_item:
             return False
         if not os.path.isfile(self._preview_file_path):
+            return False
+        if is_item_document(self._preview_item) or is_pdf_file(self._preview_file_path):
+            self._show_playlist_document(self._preview_item)
             return False
 
         self._save_timeline_for_path(
@@ -9457,7 +9679,7 @@ class AudioPlayer(QMainWindow):
         force_restart: bool = False,
         overlap: bool = False,
     ) -> bool:
-        if not file_path or not os.path.isfile(file_path):
+        if not file_path or not os.path.isfile(file_path) or is_pdf_file(file_path):
             return False
 
         channel_id = self._resolve_target_channel_id(self.current_playing_item)
@@ -9897,11 +10119,18 @@ class AudioPlayer(QMainWindow):
             and self._preview_item
             and os.path.isfile(self._preview_file_path)
         )
+        preview_is_document = preview_ready and (
+            is_item_document(self._preview_item)
+            or is_pdf_file(self._preview_file_path)
+        )
 
         if preview_ready:
             cue_item = self._preview_item
             cue_playlist_num = self._preview_playlist_num
-            self.take_preview_to_air(space_triggered=True)
+            if preview_is_document:
+                self._show_playlist_document(cue_item)
+            else:
+                self.take_preview_to_air(space_triggered=True)
             if advance_on:
                 cleared = self.advance_selection(
                     from_playlist_num=cue_playlist_num,
@@ -10640,6 +10869,9 @@ class AudioPlayer(QMainWindow):
         self._preview_player.stop()
         self._browser_player.stop()
         self._save_current_timeline_state()
+        # Capture splitter widths before widgets tear down / hide.
+        self._capture_playlist_mixer_splitter_sizes()
+        self._capture_mixer_main_splitter_sizes()
         if hasattr(self, "_remote"):
             self._remote.shutdown()
         if hasattr(self, "_midi"):

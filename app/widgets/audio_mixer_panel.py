@@ -648,10 +648,10 @@ class AudioMixerPanel(QFrame):
 
         add = QFrame()
         add.setObjectName("mixerAddStrip")
-        add.setFixedWidth(64)
+        add.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Maximum)
         add_layout = QVBoxLayout(add)
-        add_layout.setContentsMargins(6, 8, 6, 8)
-        add_layout.setSpacing(6)
+        add_layout.setContentsMargins(6, 6, 6, 6)
+        add_layout.setSpacing(4)
         add_title = QLabel("ADD")
         add_title.setObjectName("mixerStripName")
         add_title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -669,11 +669,13 @@ class AudioMixerPanel(QFrame):
             "Add a sample channel. It plays over the program and can be scrubbed or stopped."
         )
         self.add_sample_btn.clicked.connect(self.addSampleRequested.emit)
+        add_buttons = QHBoxLayout()
+        add_buttons.setContentsMargins(0, 0, 0, 0)
+        add_buttons.setSpacing(4)
+        add_buttons.addWidget(self.add_program_btn, 1)
+        add_buttons.addWidget(self.add_sample_btn, 1)
         add_layout.addWidget(add_title)
-        add_layout.addStretch(1)
-        add_layout.addWidget(self.add_program_btn)
-        add_layout.addWidget(self.add_sample_btn)
-        add_layout.addStretch(1)
+        add_layout.addLayout(add_buttons)
 
         self.master_strip = MasterMixerStrip(self)
         self.master_strip.masterVolumeChanged.connect(self.masterVolumeChanged.emit)
@@ -688,9 +690,21 @@ class AudioMixerPanel(QFrame):
             self.masterMidiLearnCancelRequested.emit
         )
 
+        master_column = QWidget()
+        master_column.setObjectName("mixerMasterColumn")
+        master_column.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding
+        )
+        master_column_layout = QVBoxLayout(master_column)
+        master_column_layout.setContentsMargins(0, 0, 0, 0)
+        master_column_layout.setSpacing(6)
+        master_column_layout.addWidget(self.master_strip, 1)
+        master_column_layout.addWidget(add, 0)
+        add.setFixedWidth(self.master_strip.maximumWidth())
+        master_column.setFixedWidth(self.master_strip.maximumWidth())
+
         root.addWidget(scroll, 1)
-        root.addWidget(add, 0)
-        root.addWidget(self.master_strip, 0)
+        root.addWidget(master_column, 0)
 
     def rebuild_channels(self, channels: list[dict]) -> None:
         """channels: [{id, name, is_main, kind, fader_db, mute}, ...]"""

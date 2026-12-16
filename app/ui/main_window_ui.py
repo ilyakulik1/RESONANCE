@@ -899,14 +899,19 @@ class MainWindowUi:
         return block
 
     def _build_playlists(self, window: AudioPlayer) -> QWidget:
-        """Горизонтальный ряд: колонки плейлистов + микшер на месте второй колонки."""
+        """Горизонтальный ряд: колонки плейлистов + микшер; ширины — через QSplitter."""
         from app.widgets.playlist_column import PlaylistColumnPanel
 
         container = QFrame()
         container.setObjectName("playlistSection")
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(0)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setObjectName("playlistMixerSplitter")
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(5)
 
         window.playlist_panels = []
         window.playlist_columns = []
@@ -928,7 +933,7 @@ class MainWindowUi:
             )
             window.playlist_panels.append(panel)
             window.playlist_columns.append(panel)
-            layout.addWidget(panel, 1)
+            splitter.addWidget(panel)
             panel.playlistsChanged.connect(window._on_playlist_tabs_changed)
             panel.add_empty_tab(title=f"Playlist {i + 1}")
 
@@ -940,9 +945,17 @@ class MainWindowUi:
         window.audio_mixer_panel.setMinimumHeight(230)
         window.audio_mixer_panel.setMaximumHeight(16777215)
         # Second slot in the row — where playlist column 2 used to sit.
-        layout.insertWidget(1, window.audio_mixer_panel, 1)
+        splitter.insertWidget(1, window.audio_mixer_panel)
 
+        for index in range(splitter.count()):
+            splitter.setStretchFactor(index, 1)
+            widget = splitter.widget(index)
+            if widget is not None:
+                widget.setMinimumWidth(160)
+
+        window.playlist_mixer_splitter = splitter
         window.playlists_layout = layout
+        layout.addWidget(splitter, 1)
         window._rebuild_playlist_registry()
         return container
 

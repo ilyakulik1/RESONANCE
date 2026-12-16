@@ -40,6 +40,7 @@ from app.playlist_io import (
     get_item_file_path,
     get_item_duration,
     is_item_placeholder,
+    is_pdf_file,
     set_item_duration,
     set_item_file_missing,
     set_item_file_path,
@@ -487,15 +488,20 @@ class PlaylistWidget(QListWidget):
         return item
 
     def assign_file_to_item(self, item: QListWidgetItem, file_path: str) -> bool:
-        """Attach an audio file to a placeholder row (e.g. drag-and-drop)."""
-        if item is None or not file_path or not is_audio_file(file_path):
+        """Attach an audio or PDF file to a placeholder row (e.g. drag-and-drop)."""
+        if item is None or not file_path:
+            return False
+        if not is_audio_file(file_path) and not is_pdf_file(file_path):
             return False
         name = item.text().strip()
         if not name or name == DEFAULT_PLACEHOLDER_NAME:
             item.setText(os.path.basename(file_path))
         self._remember_item_path(item, file_path)
-        self._apply_item_duration(item, file_path)
-        self._request_duration_probe(item, file_path)
+        if is_audio_file(file_path):
+            self._apply_item_duration(item, file_path)
+            self._request_duration_probe(item, file_path)
+        else:
+            set_item_duration(item, None)
         self.viewport().update()
         abs_path = os.path.abspath(file_path)
         self.fileImported.emit(item, abs_path)
@@ -524,9 +530,11 @@ class PlaylistWidget(QListWidget):
         else:
             insert_at = max(0, min(row, self.count()))
             self.insertItem(insert_at, item)
-        if load_duration:
+        if is_pdf_file(file_path):
+            set_item_duration(item, None)
+        elif load_duration:
             self._apply_item_duration(item, file_path)
-        self._request_duration_probe(item, file_path)
+            self._request_duration_probe(item, file_path)
         return item
 
     def file_path_at(self, row: int) -> str | None:
@@ -685,7 +693,7 @@ class PlaylistWidget(QListWidget):
                 assigned = False
                 for url in event.mimeData().urls():
                     file_path = url.toLocalFile()
-                    if is_audio_file(file_path):
+                    if is_audio_file(file_path) or is_pdf_file(file_path):
                         if self.assign_file_to_item(target_item, file_path):
                             assigned = True
                         break
@@ -697,7 +705,7 @@ class PlaylistWidget(QListWidget):
             insert_row = target_row
             for url in event.mimeData().urls():
                 file_path = url.toLocalFile()
-                if is_audio_file(file_path):
+                if is_audio_file(file_path) or is_pdf_file(file_path):
                     self.add_file(file_path, row=insert_row)
                     insert_row += 1
             event.acceptProposedAction()
