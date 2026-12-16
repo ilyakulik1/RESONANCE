@@ -219,7 +219,7 @@ class ProjectColumnState:
 class ProjectState:
     name: str = "Project"
     columns: list[ProjectColumnState] = field(default_factory=list)
-    playlist_columns: int = 2
+    playlist_columns: int = 1
     track_timelines: dict[str, dict] = field(default_factory=dict)
     track_eq: dict[str, dict] = field(default_factory=dict)
     track_fx: dict[str, dict] = field(default_factory=dict)

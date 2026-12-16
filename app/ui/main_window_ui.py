@@ -120,7 +120,8 @@ class MainWindowUi:
 
         window.timeline_section = self._build_timeline(window)
 
-        # Control → ON AIR → PREVIEW. Equalizer and mixer open in their own window.
+        # Control → ON AIR → PREVIEW. Equalizer opens in its own window;
+        # mixer sits in the playlist row (where the second column used to be).
         left_stack = QWidget()
         left_stack.setObjectName("audioLeftStack")
         left_stack.setMinimumWidth(96)
@@ -139,20 +140,10 @@ class MainWindowUi:
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
 
-        window.audio_mixer_panel = AudioMixerPanel(window)
-        window.audio_mixer_panel.setMinimumWidth(260)
-        window.audio_mixer_panel.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
-        window.audio_mixer_panel.setMinimumHeight(230)
-        window.audio_mixer_panel.setMaximumHeight(16777215)
-
         window.eq_window = FloatPanelWindow(
             window.file_properties_panel, "Equalizer", window
         )
-        window.mixer_window = FloatPanelWindow(
-            window.audio_mixer_panel, "Mixer", window
-        )
+        window.mixer_window = None
 
         audio_layout.addWidget(left_stack, 0)
         audio_layout.addWidget(window.playlist_section, 1)
@@ -214,7 +205,7 @@ class MainWindowUi:
 
         window.audio_output.setVolume(window._playback_volume)
         window.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        window.set_playlist_columns(2)
+        window.set_playlist_columns(1)
 
     @staticmethod
     def _hfw_policy(
@@ -398,7 +389,7 @@ class MainWindowUi:
         res_layout.addWidget(res_unit)
 
         window.columns_stepper = ValueStepper(
-            window, 1, MAX_PLAYLISTS, 2, parent=hidden
+            window, 1, MAX_PLAYLISTS, 1, parent=hidden
         )
         window.columns_spin = window.columns_stepper.spin_box()
         window.columns_value_label = window.columns_stepper._value_label
@@ -500,7 +491,9 @@ class MainWindowUi:
             window.toggle_track_props_window,
         )
         window.btn_open_mixer = make_fx_button(
-            "MIXER", "Show or hide the audio mixer", window.toggle_mixer_window
+            "MIXER",
+            "Show or hide the audio mixer beside the playlists",
+            window.toggle_mixer_window,
         )
 
         time_pair = QWidget(section)
@@ -906,7 +899,7 @@ class MainWindowUi:
         return block
 
     def _build_playlists(self, window: AudioPlayer) -> QWidget:
-        """Горизонтальный ряд колонок; у каждой колонки свои вкладки-плейлисты."""
+        """Горизонтальный ряд: колонки плейлистов + микшер на месте второй колонки."""
         from app.widgets.playlist_column import PlaylistColumnPanel
 
         container = QFrame()
@@ -938,6 +931,16 @@ class MainWindowUi:
             layout.addWidget(panel, 1)
             panel.playlistsChanged.connect(window._on_playlist_tabs_changed)
             panel.add_empty_tab(title=f"Playlist {i + 1}")
+
+        window.audio_mixer_panel = AudioMixerPanel(window)
+        window.audio_mixer_panel.setMinimumWidth(260)
+        window.audio_mixer_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        window.audio_mixer_panel.setMinimumHeight(230)
+        window.audio_mixer_panel.setMaximumHeight(16777215)
+        # Second slot in the row — where playlist column 2 used to sit.
+        layout.insertWidget(1, window.audio_mixer_panel, 1)
 
         window.playlists_layout = layout
         window._rebuild_playlist_registry()

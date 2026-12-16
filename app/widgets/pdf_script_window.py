@@ -6,7 +6,20 @@ import json
 import os
 from pathlib import Path
 
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    QBuffer,
+    QByteArray,
+    QEvent,
+    QFileSystemWatcher,
+    QIODevice,
+    QPoint,
+    QPointF,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -15,6 +28,7 @@ from PyQt6.QtGui import (
     QImage,
     QKeyEvent,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QShowEvent,
@@ -41,10 +55,14 @@ from PyQt6.QtWidgets import (
 
 from app.script_sheet import (
     ScriptCue,
+    ScriptStroke,
     clamp_unit,
+    clamp01,
     cue_from_track,
     cues_from_state,
+    new_cue_id,
     normalize_script,
+    strokes_from_state,
 )
 from app.ui.file_dialog import pick_open_file
 from app.ui.tokens import get_token
@@ -54,7 +72,16 @@ from app.widgets.playlist_widget import TRACK_MIME
 _MARGIN = 16
 _PAGE_GAP = 20
 _RENDER_CAP = 4096
-
+_INK_TOOLS = ("pointer", "pen", "highlight", "eraser")
+_INK_COLORS = (
+    ("#c62828", "Red"),
+    ("#212121", "Black"),
+    ("#757575", "Gray"),
+    ("#1565c0", "Blue"),
+    ("#2e7d32", "Green"),
+    ("#6a1b9a", "Purple"),
+    ("#ef6c00", "Orange"),
+)
 
 def _parse_track_mime(mime) -> tuple[int, list[int]] | None:
     if not mime.hasFormat(TRACK_MIME):
@@ -153,13 +180,56 @@ class PdfPageCanvas(QWidget):
         self._drop_label = ""
         self._describe_drop = None
         self._has_document = False
+        self._strokes: list[ScriptStroke] = []
+        self._tool = "pointer"
+        self._ink_color = _INK_COLORS[0][0]
+        self._ink_width = 2.8
+        self._active_stroke: ScriptStroke | None = None
+        self._erase_dirty = False
 
-    def bind(self, cues: list[ScriptCue]) -> None:
+    def bind(self, cues: list[ScriptCue], strokes: list[ScriptStroke] | None = None) -> None:
         self._cues = cues
+        if strokes is not None:
+            self._strokes = strokes
         self._selected_id = None
         self._press_cue = None
         self._dragging = False
+        self._active_stroke = None
         self.update()
+
+    def set_tool(self, tool: str) -> None:
+        value = str(tool or "pointer")
+        if value not in _INK_TOOLS:
+            value = "pointer"
+        if value == self._tool:
+            return
+        self._tool = value
+        self._active_stroke = None
+        self._press_cue = None
+        self._dragging = False
+        self.setCursor(self._tool_cursor())
+        self.update()
+
+    def tool(self) -> str:
+        return self._tool
+
+    def set_ink_color(self, color: str) -> None:
+        text = str(color or "").strip()
+        if text.startswith("#"):
+            self._ink_color = text
+
+    def set_ink_width(self, width: float) -> None:
+        self._ink_width = max(1.0, min(18.0, float(width)))
+
+    def strokes(self) -> list[ScriptStroke]:
+        return self._strokes
+
+    def _tool_cursor(self) -> Qt.CursorShape:
+        if self._tool == "eraser":
+            return Qt.CursorShape.PointingHandCursor
+        if self._tool in ("pen", "highlight"):
+            return Qt.CursorShape.CrossCursor
+        return Qt.CursorShape.ArrowCursor
 
     def set_services(self, track_info, resolve_drop, describe_drop=None) -> None:
         self._track_info = track_info
@@ -219,9 +289,15 @@ class PdfPageCanvas(QWidget):
         self.edited.emit()
 
     def remove_page(self, page: int) -> None:
+        before_cues = len(self._cues)
+        before_strokes = len(self._strokes)
         self._cues[:] = [cue for cue in self._cues if cue.page != page]
+        self._strokes[:] = [stroke for stroke in self._strokes if stroke.page != page]
         self._selected_id = None
         self._press_cue = None
+        self._active_stroke = None
+        if len(self._cues) == before_cues and len(self._strokes) == before_strokes:
+            return
         self.update()
         self.edited.emit()
 
@@ -248,6 +324,86 @@ class PdfPageCanvas(QWidget):
 
     def _cues_on(self, page: int) -> list[ScriptCue]:
         return [cue for cue in self._cues if cue.page == page]
+
+    def _strokes_on(self, page: int) -> list[ScriptStroke]:
+        return [stroke for stroke in self._strokes if stroke.page == page]
+
+    def _paint_stroke(self, painter: QPainter, stroke: ScriptStroke, rect: QRectF) -> None:
+        if len(stroke.points) < 1 or rect.width() <= 1 or rect.height() <= 1:
+            return
+        color = QColor(stroke.color)
+        if not color.isValid():
+            color = QColor("#c62828")
+        if stroke.kind == "highlight":
+            color.setAlpha(120)
+            width = max(8.0, float(stroke.width))
+        else:
+            width = max(1.0, float(stroke.width))
+        pen = QPen(color, width)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        points = [
+            QPointF(
+                rect.left() + clamp01(x) * rect.width(),
+                rect.top() + clamp01(y) * rect.height(),
+            )
+            for x, y in stroke.points
+        ]
+        if len(points) == 1:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(points[0], width * 0.5, width * 0.5)
+            return
+        # One path keeps alpha joins continuous (segment drawLine + RoundCap looks like dots).
+        path = QPainterPath(points[0])
+        for point in points[1:]:
+            path.lineTo(point)
+        painter.drawPath(path)
+
+    def _page_point(self, pos: QPointF) -> tuple[int, float, float] | None:
+        page = self._page_at(pos)
+        if page is None:
+            return None
+        rect = self._pages[page]
+        if rect.width() <= 1 or rect.height() <= 1:
+            return None
+        return (
+            page,
+            clamp01((pos.x() - rect.left()) / rect.width()),
+            clamp01((pos.y() - rect.top()) / rect.height()),
+        )
+
+    def _erase_near(self, pos: QPointF) -> bool:
+        page_point = self._page_point(pos)
+        if page_point is None:
+            return False
+        page, x, y = page_point
+        rect = self._pages[page]
+        # ~12 px hit radius in page-normalized units.
+        radius = 12.0 / max(rect.width(), rect.height())
+        radius_sq = radius * radius
+        removed = False
+        keep: list[ScriptStroke] = []
+        for stroke in self._strokes:
+            if stroke.page != page:
+                keep.append(stroke)
+                continue
+            hit = False
+            for px, py in stroke.points:
+                dx = px - x
+                dy = py - y
+                if dx * dx + dy * dy <= radius_sq:
+                    hit = True
+                    break
+            if hit:
+                removed = True
+            else:
+                keep.append(stroke)
+        if removed:
+            self._strokes[:] = keep
+        return removed
 
     def _page_at(self, pos: QPointF, *, sloppy: bool = False) -> int | None:
         for index, rect in enumerate(self._pages):
@@ -393,6 +549,14 @@ class PdfPageCanvas(QWidget):
         painter.drawRect(rect.adjusted(0, 0, -1, -1))
         if self._drop_norm is not None and self._drop_page == page:
             self._paint_drop_guide(painter, rect)
+        for stroke in self._strokes_on(page):
+            self._paint_stroke(painter, stroke, rect)
+        if (
+            self._active_stroke is not None
+            and self._active_stroke.page == page
+            and self._active_stroke.points
+        ):
+            self._paint_stroke(painter, self._active_stroke, rect)
         cues = self._cues_on(page)
         ordered = [cue for cue in cues if cue.id != self._selected_id]
         ordered.extend(cue for cue in cues if cue.id == self._selected_id)
@@ -532,6 +696,9 @@ class PdfPageCanvas(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.RightButton:
+            if self._tool in ("pen", "highlight", "eraser"):
+                event.accept()
+                return
             self._delete_at(event.position())
             event.accept()
             return
@@ -539,6 +706,32 @@ class PdfPageCanvas(QWidget):
             return
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         pos = event.position()
+        if self._tool in ("pen", "highlight"):
+            page_point = self._page_point(pos)
+            if page_point is None:
+                return
+            page, x, y = page_point
+            kind = "highlight" if self._tool == "highlight" else "pen"
+            color = self._ink_color
+            width = 12.0 if kind == "highlight" else self._ink_width
+            self._active_stroke = ScriptStroke(
+                id=new_cue_id(),
+                page=page,
+                color=color,
+                width=width,
+                points=[(x, y)],
+                kind=kind,
+            )
+            self._selected_id = None
+            self.update()
+            event.accept()
+            return
+        if self._tool == "eraser":
+            self._erase_dirty = self._erase_near(pos)
+            if self._erase_dirty:
+                self.update()
+            event.accept()
+            return
         cue = self._hit(pos)
         if cue is None:
             if self._selected_id is not None:
@@ -560,6 +753,23 @@ class PdfPageCanvas(QWidget):
 
     def mouseMoveEvent(self, event):
         pos = event.position()
+        if self._tool in ("pen", "highlight") and self._active_stroke is not None:
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                page_point = self._page_point(pos)
+                if page_point is not None and page_point[0] == self._active_stroke.page:
+                    _page, x, y = page_point
+                    last = self._active_stroke.points[-1]
+                    if abs(last[0] - x) + abs(last[1] - y) >= 0.0015:
+                        self._active_stroke.points.append((x, y))
+                        self.update()
+            event.accept()
+            return
+        if self._tool == "eraser" and event.buttons() & Qt.MouseButton.LeftButton:
+            if self._erase_near(pos):
+                self._erase_dirty = True
+                self.update()
+            event.accept()
+            return
         if self._press_cue is not None and event.buttons() & Qt.MouseButton.LeftButton:
             if not self._dragging:
                 delta = pos - self._press_pos
@@ -570,14 +780,34 @@ class PdfPageCanvas(QWidget):
             self._move_anchor(self._press_cue, pos)
             self.update()
             return
-        self.setCursor(
-            Qt.CursorShape.OpenHandCursor
-            if self._hit(pos) is not None
-            else Qt.CursorShape.ArrowCursor
-        )
+        if self._tool == "pointer":
+            self.setCursor(
+                Qt.CursorShape.OpenHandCursor
+                if self._hit(pos) is not None
+                else Qt.CursorShape.ArrowCursor
+            )
+        else:
+            self.setCursor(self._tool_cursor())
 
     def mouseReleaseEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton or self._press_cue is None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._tool in ("pen", "highlight"):
+            stroke = self._active_stroke
+            self._active_stroke = None
+            if stroke is not None and stroke.points:
+                self._strokes.append(stroke)
+                self.edited.emit()
+            self.update()
+            event.accept()
+            return
+        if self._tool == "eraser":
+            if self._erase_dirty:
+                self._erase_dirty = False
+                self.edited.emit()
+            event.accept()
+            return
+        if self._press_cue is None:
             return
         cue = self._press_cue
         dragged = self._dragging
@@ -594,6 +824,9 @@ class PdfPageCanvas(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._tool != "pointer":
+            event.accept()
             return
         cue = self._hit(event.position())
         self._press_cue = None
@@ -613,12 +846,20 @@ class PdfPageCanvas(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            self.remove_selected()
+            if self._tool == "pointer":
+                self.remove_selected()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape and self._tool != "pointer":
+            self.set_tool("pointer")
             event.accept()
             return
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event):
+        if self._tool != "pointer":
+            event.accept()
+            return
         self._delete_at(QPointF(event.pos()))
         event.accept()
 
@@ -757,6 +998,7 @@ class PdfScriptView(QWidget):
         self._fit = True
         self._zoom = 1.0
         self._cues: list[ScriptCue] = []
+        self._strokes: list[ScriptStroke] = []
         self._mark_armed = False
         self._keep_mark_armed = False
         self._rendered: dict[int, tuple[int, int]] = {}
@@ -767,9 +1009,24 @@ class PdfScriptView(QWidget):
         self._mark_armed = False
         self._keep_mark_armed = False
         self._deck_overlay: PdfDeckOverlay | None = None
+        self._pdf_mtime = 0.0
+        self._pdf_size = -1
+        self._pdf_digest = ""
+        self._pdf_buffer: QBuffer | None = None
+        self._pdf_bytes = QByteArray()
+        self._reloading_pdf = False
+        self._reload_retries = 0
+        self._reload_force = False
+        self._ink_tool_buttons: dict[str, QPushButton] = {}
+        self._ink_color_buttons: dict[str, QPushButton] = {}
 
         self._doc = QPdfDocument(self)
         self._doc.statusChanged.connect(self._on_pdf_status)
+        self._file_watcher = QFileSystemWatcher(self)
+        self._file_watcher.fileChanged.connect(self._on_pdf_file_changed)
+        self._reload_timer = QTimer(self)
+        self._reload_timer.setSingleShot(True)
+        self._reload_timer.timeout.connect(self._reload_pdf_from_disk)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -824,6 +1081,39 @@ class PdfScriptView(QWidget):
         self._cue_prev_btn.setToolTip("Previous mark. Loads that track in Preview.")
         self._cue_next_btn = self._tool_button("Next", lambda: self.cueStepRequested.emit(1))
         self._cue_next_btn.setToolTip("Next mark. Loads that track in Preview.")
+        self._pointer_btn = self._tool_button("Select", lambda: self._set_ink_tool("pointer"))
+        self._pointer_btn.setCheckable(True)
+        self._pointer_btn.setChecked(True)
+        self._pointer_btn.setToolTip("Select and move track marks")
+        self._pen_btn = self._tool_button("Pen", lambda: self._set_ink_tool("pen"))
+        self._pen_btn.setCheckable(True)
+        self._pen_btn.setToolTip("Draw freehand notes or strike-throughs")
+        self._highlight_btn = self._tool_button("Hi", lambda: self._set_ink_tool("highlight"))
+        self._highlight_btn.setCheckable(True)
+        self._highlight_btn.setToolTip("Highlighter")
+        self._eraser_btn = self._tool_button("Eraser", lambda: self._set_ink_tool("eraser"))
+        self._eraser_btn.setCheckable(True)
+        self._eraser_btn.setToolTip("Erase drawings")
+        self._ink_tool_buttons = {
+            "pointer": self._pointer_btn,
+            "pen": self._pen_btn,
+            "highlight": self._highlight_btn,
+            "eraser": self._eraser_btn,
+        }
+        for color, label in _INK_COLORS:
+            btn = QPushButton()
+            btn.setObjectName("scriptInkSwatch")
+            btn.setFixedSize(18, 18)
+            btn.setCheckable(True)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setToolTip(f"Pen color · {label}")
+            btn.setStyleSheet(
+                f"QPushButton {{ background:{color}; border:1px solid #00000055; border-radius:3px; }}"
+                f"QPushButton:checked {{ border:2px solid #ffffff; }}"
+            )
+            btn.clicked.connect(lambda _checked=False, value=color: self._set_ink_color(value))
+            self._ink_color_buttons[color] = btn
+        self._ink_color_buttons[_INK_COLORS[0][0]].setChecked(True)
 
         toolbar.addWidget(self._open_btn)
         toolbar.addWidget(self._file_label, 1)
@@ -832,13 +1122,25 @@ class PdfScriptView(QWidget):
         toolbar.addWidget(self._zoom_label)
         toolbar.addWidget(self._zoom_in_btn)
         toolbar.addWidget(self._fit_btn)
-        toolbar.addWidget(self._clear_btn)
         toolbar.addWidget(self._follow_box)
         toolbar.addWidget(self._step_btn)
         toolbar.addWidget(self._cue_prev_btn)
         toolbar.addWidget(self._cue_next_btn)
         toolbar.addWidget(self._collapse_btn)
         root.addLayout(toolbar)
+
+        ink_bar = QHBoxLayout()
+        ink_bar.setContentsMargins(0, 0, 0, 0)
+        ink_bar.setSpacing(6)
+        ink_bar.addWidget(self._pointer_btn)
+        ink_bar.addWidget(self._pen_btn)
+        ink_bar.addWidget(self._highlight_btn)
+        ink_bar.addWidget(self._eraser_btn)
+        for btn in self._ink_color_buttons.values():
+            ink_bar.addWidget(btn)
+        ink_bar.addWidget(self._clear_btn)
+        ink_bar.addStretch(1)
+        root.addLayout(ink_bar)
 
         self._scroll = QScrollArea()
         self._scroll.setObjectName("scriptScroll")
@@ -860,7 +1162,7 @@ class PdfScriptView(QWidget):
         self._canvas.cueInspectRequested.connect(self.cueInspectRequested.emit)
         self._canvas.pdfDropped.connect(self.open_pdf_path)
         self._canvas.zoomRequested.connect(self._on_zoom_steps)
-        self._canvas.bind(self._cues)
+        self._canvas.bind(self._cues, self._strokes)
         self._canvas.installEventFilter(self)
         self._scroll.setWidget(self._canvas)
         self._scroll.viewport().installEventFilter(self)
@@ -868,7 +1170,8 @@ class PdfScriptView(QWidget):
         root.addWidget(self._scroll, 1)
 
         self._hint = QLabel(
-            "Click a line to load that track. Double-click it for EQ, reverb, and delay."
+            "Click a line to load that track. Double-click it for EQ, reverb, and delay. "
+            "Pen / Hi draw notes on the page."
         )
         self._hint.setObjectName("sectionLabel")
         self._hint.setWordWrap(True)
@@ -932,6 +1235,43 @@ class PdfScriptView(QWidget):
     def space_step(self) -> bool:
         return self._step_btn.isChecked()
 
+    def _set_ink_tool(self, tool: str) -> None:
+        value = str(tool or "pointer")
+        if value not in _INK_TOOLS:
+            value = "pointer"
+        self._canvas.set_tool(value)
+        for name, btn in self._ink_tool_buttons.items():
+            checked = name == value
+            if btn.isChecked() != checked:
+                btn.blockSignals(True)
+                btn.setChecked(checked)
+                btn.blockSignals(False)
+        if value == "pointer":
+            self._hint.setText(
+                "Click a line to load that track. Double-click it for EQ, reverb, and delay. "
+                "Pen / Hi draw notes on the page."
+            )
+        elif value == "pen":
+            self._hint.setText("Draw freehand notes or strike-throughs. Right-click cancels.")
+        elif value == "highlight":
+            self._hint.setText("Highlight text or passages. Switch to Select to move marks.")
+        else:
+            self._hint.setText("Drag over drawings to erase them.")
+
+    def _set_ink_color(self, color: str) -> None:
+        text = str(color or "").strip()
+        if not text.startswith("#"):
+            return
+        self._canvas.set_ink_color(text)
+        for value, btn in self._ink_color_buttons.items():
+            checked = value == text
+            if btn.isChecked() != checked:
+                btn.blockSignals(True)
+                btn.setChecked(checked)
+                btn.blockSignals(False)
+        if self._canvas.tool() == "pointer":
+            self._set_ink_tool("pen")
+
     def current_cue(self) -> ScriptCue | None:
         selected = self._canvas._selected_id
         if not selected:
@@ -990,8 +1330,14 @@ class PdfScriptView(QWidget):
             same_path = _same_path(self._pdf_path, path)
             page_changed = page != self._page or not same_path
             self._cues = cues_from_state(normalized)
-            self._canvas.bind(self._cues)
+            self._strokes = strokes_from_state(normalized)
+            self._canvas.bind(self._cues, self._strokes)
             if same_path and path and self._page_count > 0:
+                if self._pdf_file_changed_on_disk(path):
+                    self._page = page
+                    self._load_pdf_file(path)
+                    self._sync_nav()
+                    return
                 if page_changed:
                     self._scroll_to_page(page)
                 else:
@@ -1005,13 +1351,15 @@ class PdfScriptView(QWidget):
             if path and os.path.isfile(path):
                 self._load_pdf_file(path)
             elif path:
-                self._doc.close()
+                self._close_pdf_document()
+                self._watch_pdf_path("")
                 self._reset_pages()
                 self._canvas.set_has_document(False)
                 self._canvas.set_message("PDF file was not found. Notes on it are kept.")
                 self._sync_nav()
             else:
-                self._doc.close()
+                self._close_pdf_document()
+                self._watch_pdf_path("")
                 self._reset_pages()
                 self._canvas.set_has_document(False)
                 self._canvas.set_message("")
@@ -1026,6 +1374,7 @@ class PdfScriptView(QWidget):
                 "pdf": self._pdf_path,
                 "page": self._page,
                 "cues": [cue.to_dict() for cue in self._cues],
+                "strokes": [stroke.to_dict() for stroke in self._strokes],
             }
         )
 
@@ -1064,6 +1413,8 @@ class PdfScriptView(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self._pdf_path and self._pdf_file_changed_on_disk(self._pdf_path):
+            self._reload_timer.start(0)
         QTimer.singleShot(0, self._relayout)
         self._canvas.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -1189,17 +1540,125 @@ class PdfScriptView(QWidget):
         height = max(1, self._scroll.viewport().height())
         self._canvas.set_document_layout([], width, height)
 
+    @staticmethod
+    def _pdf_fingerprint(path: str) -> tuple[float, int] | None:
+        try:
+            st = os.stat(path)
+            return float(st.st_mtime), int(st.st_size)
+        except OSError:
+            return None
+
+    def _pdf_file_changed_on_disk(self, path: str) -> bool:
+        fp = self._pdf_fingerprint(path)
+        if fp is None:
+            return False
+        mtime, size = fp
+        return size != self._pdf_size or abs(mtime - self._pdf_mtime) > 1e-6
+
+    def _remember_pdf_fingerprint(self, path: str) -> None:
+        fp = self._pdf_fingerprint(path)
+        if fp is None:
+            self._pdf_mtime = 0.0
+            self._pdf_size = -1
+            return
+        self._pdf_mtime, self._pdf_size = fp
+
+    def _watch_pdf_path(self, path: str) -> None:
+        for old in list(self._file_watcher.files()):
+            self._file_watcher.removePath(old)
+        if path and os.path.isfile(path):
+            self._file_watcher.addPath(path)
+
+    def _on_pdf_file_changed(self, path: str) -> None:
+        # Some platforms drop the watch after a replace — put it back.
+        if path and os.path.isfile(path) and path not in self._file_watcher.files():
+            self._file_watcher.addPath(path)
+        if not _same_path(path, self._pdf_path):
+            return
+        self._reload_timer.start(300)
+
+    def _reload_pdf_from_disk(self) -> None:
+        path = self._pdf_path
+        if not path or not os.path.isfile(path):
+            return
+        if not self._pdf_file_changed_on_disk(path) and self._page_count > 0:
+            self._watch_pdf_path(path)
+            return
+        if self._reloading_pdf:
+            self._reload_timer.start(300)
+            return
+        keep_page = self._page
+        bar = self._scroll.verticalScrollBar()
+        keep_scroll = int(bar.value()) if bar is not None else 0
+        self._reloading_pdf = True
+        try:
+            if not self._load_pdf_file(path):
+                return
+            if self._page_count > 0:
+                self._page = max(0, min(keep_page, self._page_count - 1))
+            if bar is not None:
+                bar.setValue(keep_scroll)
+            self._schedule_render()
+        finally:
+            self._reloading_pdf = False
+
+    def _close_pdf_document(self) -> None:
+        try:
+            self._doc.close()
+        except Exception:
+            pass
+        if self._pdf_buffer is not None:
+            try:
+                self._pdf_buffer.close()
+            except Exception:
+                pass
+            self._pdf_buffer.deleteLater()
+            self._pdf_buffer = None
+        self._pdf_bytes = QByteArray()
+
+    def _open_pdf_device(self, path: str) -> QPdfDocument.Error:
+        """Load PDF bytes from disk so edits are not masked by path/mmap cache."""
+        self._close_pdf_document()
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            return QPdfDocument.Error.FileNotFound
+        if not raw:
+            return QPdfDocument.Error.InvalidFileFormat
+        self._pdf_bytes = QByteArray(raw)
+        buffer = QBuffer(self)
+        buffer.setData(self._pdf_bytes)
+        if not buffer.open(QIODevice.OpenModeFlag.ReadOnly):
+            buffer.deleteLater()
+            return QPdfDocument.Error.FileNotFound
+        self._pdf_buffer = buffer
+        return self._doc.load(buffer)
+
     def _load_pdf_file(self, path: str) -> bool:
-        self._doc.close()
         self._reset_pages()
-        error = self._doc.load(path)
+        error = self._open_pdf_device(path)
         if error == QPdfDocument.Error.IncorrectPassword and not self._prompt_password(path):
             self._page_count = 0
             self._canvas.set_has_document(False)
             self._canvas.set_message("This PDF needs a password.")
             self._sync_nav()
+            self._watch_pdf_path("")
             return False
-        error = self._doc.error()
+        if error not in (
+            QPdfDocument.Error.None_,
+            QPdfDocument.Error.DataNotYetAvailable,
+        ):
+            # Fall back to path load if the buffer path failed oddly.
+            self._close_pdf_document()
+            error = self._doc.load(path)
+            if error == QPdfDocument.Error.IncorrectPassword and not self._prompt_password(path):
+                self._page_count = 0
+                self._canvas.set_has_document(False)
+                self._canvas.set_message("This PDF needs a password.")
+                self._sync_nav()
+                self._watch_pdf_path("")
+                return False
         if error not in (
             QPdfDocument.Error.None_,
             QPdfDocument.Error.DataNotYetAvailable,
@@ -1208,7 +1667,10 @@ class PdfScriptView(QWidget):
             self._canvas.set_has_document(False)
             self._canvas.set_message(self._error_text(error))
             self._sync_nav()
+            self._watch_pdf_path("")
             return False
+        self._remember_pdf_fingerprint(path)
+        self._watch_pdf_path(path)
         if self._doc.status() == QPdfDocument.Status.Ready:
             self._apply_ready()
         else:
@@ -1226,7 +1688,7 @@ class PdfScriptView(QWidget):
             if not ok:
                 return False
             self._doc.setPassword(text)
-            error = self._doc.load(path)
+            error = self._open_pdf_device(path)
             if error in (
                 QPdfDocument.Error.None_,
                 QPdfDocument.Error.DataNotYetAvailable,
@@ -1565,14 +2027,21 @@ class PdfScriptView(QWidget):
                 self._canvas.drop_image(page)
 
     def _clear_page(self) -> None:
-        count = sum(1 for cue in self._cues if cue.page == self._page)
-        if count <= 0:
+        note_count = sum(1 for cue in self._cues if cue.page == self._page)
+        ink_count = sum(1 for stroke in self._strokes if stroke.page == self._page)
+        if note_count <= 0 and ink_count <= 0:
             return
-        noun = "note" if count == 1 else "notes"
+        parts: list[str] = []
+        if note_count:
+            noun = "note" if note_count == 1 else "notes"
+            parts.append(f"{note_count} {noun}")
+        if ink_count:
+            noun = "drawing" if ink_count == 1 else "drawings"
+            parts.append(f"{ink_count} {noun}")
         answer = QMessageBox.question(
             self,
-            "Clear notes",
-            f"Remove {count} {noun} on this page?",
+            "Clear page",
+            f"Remove {' and '.join(parts)} on this page?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1612,15 +2081,29 @@ class PdfScriptView(QWidget):
         current = (self._page + 1) if has_pages else 0
         self._page_label.setText(f"{current} / {count}")
         on_page = sum(1 for cue in self._cues if cue.page == self._page)
-        self._clear_btn.setEnabled(on_page > 0)
-        if not self._pdf_path:
+        ink_on_page = sum(1 for stroke in self._strokes if stroke.page == self._page)
+        self._clear_btn.setEnabled(on_page > 0 or ink_on_page > 0)
+        tool = self._canvas.tool()
+        if tool == "pen":
+            hint = "Draw freehand notes or strike-throughs. Right-click cancels."
+        elif tool == "highlight":
+            hint = "Highlight text or passages. Switch to Select to move marks."
+        elif tool == "eraser":
+            hint = "Drag over drawings to erase them."
+        elif not self._pdf_path:
             hint = "Scroll through the pages. Click a line to load that track."
+        elif on_page == 1 and ink_on_page:
+            hint = f"1 note and {ink_on_page} drawing(s) on this page."
         elif on_page == 1:
             hint = "1 note on the page in view. Click it to load the track in preview."
+        elif on_page and ink_on_page:
+            hint = f"{on_page} notes and {ink_on_page} drawing(s) on this page."
         elif on_page:
             hint = f"{on_page} notes on the page in view. Click a line to load that track."
+        elif ink_on_page:
+            hint = f"{ink_on_page} drawing(s) on this page. Use Eraser to remove them."
         else:
-            hint = "Drop a playlist track on the page to draw a line."
+            hint = "Drop a playlist track on the page, or use Pen / Hi for notes."
         self._hint.setText(hint)
         self._update_file_label()
         self._sync_zoom_label()

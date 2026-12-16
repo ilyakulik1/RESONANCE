@@ -2231,14 +2231,11 @@ class AudioPlayer(QMainWindow):
         self._refresh_mixer_panel()
 
     def _setup_audio_fx_window(self) -> None:
-        for win in (
-            getattr(self, "eq_window", None),
-            getattr(self, "mixer_window", None),
-        ):
-            if win is None:
-                continue
-            win.visibilityChanged.connect(self._sync_audio_fx_chrome)
-            win.closedByUser.connect(self._on_audio_fx_closed)
+        win = getattr(self, "eq_window", None)
+        if win is None:
+            return
+        win.visibilityChanged.connect(self._sync_audio_fx_chrome)
+        win.closedByUser.connect(self._on_audio_fx_closed)
 
     def toggle_eq_window(self, _checked: bool = False) -> None:
         win = getattr(self, "eq_window", None)
@@ -2285,14 +2282,21 @@ class AudioPlayer(QMainWindow):
         return None
 
     def toggle_mixer_window(self, _checked: bool = False) -> None:
-        win = getattr(self, "mixer_window", None)
-        self._set_panel_visible(win, not (win.isVisible() if win is not None else False))
+        panel = getattr(self, "audio_mixer_panel", None)
+        self._set_mixer_window_visible(
+            not (panel.isVisible() if panel is not None else False)
+        )
 
     def _set_eq_window_visible(self, visible: bool) -> None:
         self._set_panel_visible(getattr(self, "eq_window", None), visible)
 
     def _set_mixer_window_visible(self, visible: bool) -> None:
-        self._set_panel_visible(getattr(self, "mixer_window", None), visible)
+        panel = getattr(self, "audio_mixer_panel", None)
+        if panel is None:
+            return
+        panel.setVisible(bool(visible))
+        self._sync_audio_fx_chrome()
+        self._save_audio_fx_config()
 
     def _set_panel_visible(self, win, visible: bool) -> None:
         if win is None:
@@ -2318,16 +2322,19 @@ class AudioPlayer(QMainWindow):
         self._sync_view_menu_actions()
 
     def _sync_audio_fx_buttons(self) -> None:
-        for win, button in (
+        for target, button in (
             (
                 getattr(self, "_track_eq_fx_window", None),
                 getattr(self, "btn_open_eq", None),
             ),
-            (getattr(self, "mixer_window", None), getattr(self, "btn_open_mixer", None)),
+            (
+                getattr(self, "audio_mixer_panel", None),
+                getattr(self, "btn_open_mixer", None),
+            ),
         ):
             if button is None:
                 continue
-            active = bool(win is not None and win.isVisible())
+            active = bool(target is not None and target.isVisible())
             button.blockSignals(True)
             button.setChecked(active)
             button.blockSignals(False)
@@ -2352,22 +2359,30 @@ class AudioPlayer(QMainWindow):
 
     def _restore_audio_fx_window(self, config: dict) -> None:
         eq = getattr(self, "eq_window", None)
-        mixer = getattr(self, "mixer_window", None)
+        mixer = getattr(self, "audio_mixer_panel", None)
         self._apply_saved_panel_geometry(eq, config.get("eq_window_geometry"))
-        self._apply_saved_panel_geometry(mixer, config.get("mixer_window_geometry"))
         has_new = "eq_window_visible" in config or "mixer_window_visible" in config
         if not has_new:
             if config.get("audio_fx_visible") is True:
                 tab = config.get("audio_fx_tab", 0)
-                target = mixer if tab == 1 else eq
-                self._apply_saved_panel_geometry(target, config.get("audio_fx_geometry"))
-                if target is not None:
-                    target.show()
+                if tab == 1:
+                    if mixer is not None:
+                        mixer.show()
+                else:
+                    self._apply_saved_panel_geometry(
+                        eq, config.get("audio_fx_geometry")
+                    )
+                    if eq is not None:
+                        eq.show()
+            elif mixer is not None:
+                # Docked mixer is part of the main layout by default.
+                mixer.show()
             return
         if config.get("eq_window_visible") is True and eq is not None:
             eq.show()
-        if config.get("mixer_window_visible") is True and mixer is not None:
-            mixer.show()
+        if mixer is not None:
+            # Default on: only hide when the saved flag is explicitly false.
+            mixer.setVisible(config.get("mixer_window_visible") is not False)
 
     def _on_mixer_master_volume(self, volume: float) -> None:
         self._on_master_volume_changed(volume)
@@ -2711,7 +2726,20 @@ class AudioPlayer(QMainWindow):
         name = os.path.basename(path)
         candidate = self.project.root / "media" / name
         try:
-            if candidate.is_file() and candidate.stat().st_size == os.path.getsize(path):
+            if candidate.is_file():
+                src_stat = os.stat(path)
+                dst_stat = candidate.stat()
+                # Same bytes already in the project — keep the existing path.
+                if (
+                    dst_stat.st_size == src_stat.st_size
+                    and dst_stat.st_mtime >= src_stat.st_mtime - 1.0
+                ):
+                    return str(candidate.resolve())
+                # Source was edited: overwrite the project copy in place so the
+                # open PDF path (and file watcher) stay pointed at the same file.
+                import shutil
+
+                shutil.copy2(path, candidate)
                 return str(candidate.resolve())
         except OSError:
             pass
@@ -5938,7 +5966,7 @@ class AudioPlayer(QMainWindow):
             mixer_visible = not self.video_mixer.model.panel_collapsed
         set_checked(self._view_video_mixer_act, mixer_visible)
         eq = getattr(self, "eq_window", None)
-        mixer = getattr(self, "mixer_window", None)
+        mixer = getattr(self, "audio_mixer_panel", None)
         set_checked(self._view_eq_act, bool(eq is not None and eq.isVisible()))
         set_checked(self._view_mixer_act, bool(mixer is not None and mixer.isVisible()))
         set_checked(
@@ -6809,7 +6837,7 @@ class AudioPlayer(QMainWindow):
         return ProjectState(
             name=self.project.name,
             columns=columns[:MAX_PLAYLISTS],
-            playlist_columns=self.columns_spin.value() if hasattr(self, "columns_spin") else 2,
+            playlist_columns=self.columns_spin.value() if hasattr(self, "columns_spin") else 1,
             track_timelines={
                 path: self._timeline_state_to_dict(state)
                 for path, state in self._track_timeline_state.items()
@@ -7540,7 +7568,7 @@ class AudioPlayer(QMainWindow):
                     bool(config.get("view_playlists", True))
                 )
             self._restore_audio_fx_window(config)
-            self._sync_view_menu_actions()
+            self._sync_audio_fx_chrome()
             self._sync_mode_readout()
         except Exception as e:
             print(f"Error loading config: {e}")
@@ -7645,20 +7673,19 @@ class AudioPlayer(QMainWindow):
             else:
                 config["audio_browser_splitter"] = self.audio_browser_splitter.sizes()
 
-        for prefix, win in (
-            ("eq_window", getattr(self, "eq_window", None)),
-            ("mixer_window", getattr(self, "mixer_window", None)),
-        ):
-            if win is None:
-                continue
-            geo = win.geometry()
-            config[f"{prefix}_visible"] = win.isVisible()
-            config[f"{prefix}_geometry"] = [
+        eq = getattr(self, "eq_window", None)
+        if eq is not None:
+            geo = eq.geometry()
+            config["eq_window_visible"] = eq.isVisible()
+            config["eq_window_geometry"] = [
                 geo.x(),
                 geo.y(),
                 geo.width(),
                 geo.height(),
             ]
+        mixer = getattr(self, "audio_mixer_panel", None)
+        if mixer is not None:
+            config["mixer_window_visible"] = mixer.isVisible()
 
         if hasattr(self, "file_browser"):
             config["browser_tabs"] = [

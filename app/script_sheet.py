@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 def new_cue_id() -> str:
@@ -12,6 +12,10 @@ def new_cue_id() -> str:
 
 def clamp_unit(value: float) -> float:
     return min(0.985, max(0.015, float(value)))
+
+
+def clamp01(value: float) -> float:
+    return min(1.0, max(0.0, float(value)))
 
 
 @dataclass
@@ -36,6 +40,81 @@ class ScriptCue:
             "label": self.label,
             "color": self.color,
         }
+
+
+@dataclass
+class ScriptStroke:
+    """Freehand ink on a PDF page. Points are page-normalized 0…1."""
+
+    id: str
+    page: int
+    color: str
+    width: float
+    points: list[tuple[float, float]] = field(default_factory=list)
+    kind: str = "pen"  # pen | highlight
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "page": int(self.page),
+            "color": self.color,
+            "width": round(max(0.5, float(self.width)), 2),
+            "kind": self.kind if self.kind in ("pen", "highlight") else "pen",
+            "points": [
+                [round(clamp01(x), 5), round(clamp01(y), 5)] for x, y in self.points
+            ],
+        }
+
+
+def _stroke_from_dict(entry: object) -> ScriptStroke | None:
+    if not isinstance(entry, dict):
+        return None
+    color = str(entry.get("color") or "").strip()
+    if not color.startswith("#"):
+        color = "#c62828"
+    kind = str(entry.get("kind") or "pen").strip().lower()
+    if kind not in ("pen", "highlight"):
+        kind = "pen"
+    try:
+        page = max(0, int(entry.get("page") or 0))
+        width = max(0.5, float(entry.get("width") or 2.5))
+    except (TypeError, ValueError):
+        return None
+    raw_points = entry.get("points")
+    if not isinstance(raw_points, list) or len(raw_points) < 1:
+        return None
+    points: list[tuple[float, float]] = []
+    for item in raw_points:
+        try:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                points.append((clamp01(float(item[0])), clamp01(float(item[1]))))
+        except (TypeError, ValueError):
+            continue
+    if not points:
+        return None
+    stroke_id = str(entry.get("id") or "").strip() or new_cue_id()
+    return ScriptStroke(
+        id=stroke_id,
+        page=page,
+        color=color,
+        width=width,
+        points=points,
+        kind=kind,
+    )
+
+
+def strokes_from_state(state: dict | None) -> list[ScriptStroke]:
+    if not isinstance(state, dict):
+        return []
+    raw = state.get("strokes")
+    if not isinstance(raw, list):
+        return []
+    strokes: list[ScriptStroke] = []
+    for entry in raw:
+        stroke = _stroke_from_dict(entry)
+        if stroke is not None:
+            strokes.append(stroke)
+    return strokes
 
 
 def cue_from_track(track: dict, page: int, x: float, y: float) -> ScriptCue | None:
@@ -117,6 +196,10 @@ def normalize_script(data: dict | None) -> dict | None:
     except (TypeError, ValueError):
         page = 0
     cues = [cue.to_dict() for cue in cues_from_state(data)]
-    if not pdf and not cues:
+    strokes = [stroke.to_dict() for stroke in strokes_from_state(data)]
+    if not pdf and not cues and not strokes:
         return None
-    return {"pdf": pdf, "page": page, "cues": cues}
+    payload = {"pdf": pdf, "page": page, "cues": cues}
+    if strokes:
+        payload["strokes"] = strokes
+    return payload
