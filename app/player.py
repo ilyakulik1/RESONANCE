@@ -62,6 +62,8 @@ from app.eq_dsp import (
 from app.eq_state import EqState
 from app.fx_dsp import TrackFxState
 from app.midi import (
+    map_midi_to_fader_db,
+    map_midi_to_master_linear,
     FADE_MODE_TAKE_TARGETS,
     MidiHub,
     TARGET_FADE_HCUT,
@@ -2344,11 +2346,13 @@ class AudioPlayer(QMainWindow):
         panel.channelMidiLearnCancelRequested.connect(
             lambda _cid: self._midi.cancel_learn() if hasattr(self, "_midi") else None
         )
+        panel.channelMidiRangeRequested.connect(self._midi_edit_mixer_fader_range)
         panel.masterMidiLearnRequested.connect(self._midi_learn_master)
         panel.masterMidiClearRequested.connect(self._midi_clear_master)
         panel.masterMidiLearnCancelRequested.connect(
             lambda: self._midi.cancel_learn() if hasattr(self, "_midi") else None
         )
+        panel.masterMidiRangeRequested.connect(self._midi_edit_master_range)
         self._refresh_mixer_panel()
 
     def _setup_audio_fx_window(self) -> None:
@@ -2532,13 +2536,14 @@ class AudioPlayer(QMainWindow):
             cid = str(info["id"])
             binding = self._midi.binding_for(mixer_fader_target(cid))
             panel.set_channel_midi_label(
-                cid, None if binding is None else binding.label()
+                cid,
+                None if binding is None else binding.label(value_kind="fader_db"),
             )
-        master_binding = self._midi.binding_for(TARGET_MASTER_VOLUME)
-        if master_binding is None:
-            master_binding = self._midi.binding_for(TARGET_MIXER_FADER_MASTER)
+        master_binding = self._midi_binding_for_master()
         panel.master_strip.set_midi_binding_label(
-            None if master_binding is None else master_binding.label()
+            None
+            if master_binding is None
+            else master_binding.label(value_kind="master_linear"),
         )
 
     def _setup_analysis_status_ui(self) -> None:
@@ -5675,6 +5680,9 @@ class AudioPlayer(QMainWindow):
         self._midi_clear_act = QAction("Clear Master Volume mapping", self)
         self._midi_clear_act.triggered.connect(self._midi_clear_master)
         menu.addAction(self._midi_clear_act)
+        self._midi_master_range_act = QAction("Master Volume MIDI range…", self)
+        self._midi_master_range_act.triggered.connect(self._midi_edit_master_range)
+        menu.addAction(self._midi_master_range_act)
         menu.addSeparator()
         self._midi_learn_on_air_act = QAction("Learn ON AIR", self)
         self._midi_learn_on_air_act.triggered.connect(
@@ -5747,11 +5755,19 @@ class AudioPlayer(QMainWindow):
     def _sync_midi_menu(self) -> None:
         binding = self._midi.binding_for(TARGET_MASTER_VOLUME) if hasattr(self, "_midi") else None
         if binding is None:
+            binding = (
+                self._midi.binding_for(TARGET_MIXER_FADER_MASTER)
+                if hasattr(self, "_midi")
+                else None
+            )
+        if binding is None:
             self._midi_clear_act.setText("Clear Master Volume mapping")
             self._midi_clear_act.setEnabled(False)
+            self._midi_master_range_act.setEnabled(False)
         else:
             self._midi_clear_act.setText(f"Clear Master Volume ({binding.label()})")
             self._midi_clear_act.setEnabled(True)
+            self._midi_master_range_act.setEnabled(True)
         learning = bool(getattr(self, "_midi", None) and self._midi.learn_target)
         self._midi_learn_act.setText(
             "Cancel MIDI Learn" if learning else "Learn Master Volume"
@@ -5936,10 +5952,76 @@ class AudioPlayer(QMainWindow):
         elif target == TARGET_PDF_CUE_NEXT:
             self.step_pdf_cue(1)
 
+    def _midi_binding_for_master(self):
+        if not hasattr(self, "_midi"):
+            return None
+        binding = self._midi.binding_for(TARGET_MASTER_VOLUME)
+        if binding is None:
+            binding = self._midi.binding_for(TARGET_MIXER_FADER_MASTER)
+        return binding
+
+    def _midi_edit_value_map(
+        self,
+        target: str,
+        *,
+        title: str,
+        mode: str,
+    ) -> None:
+        if not hasattr(self, "_midi"):
+            return
+        binding = self._midi.binding_for(target)
+        if binding is None:
+            return
+        from PyQt6.QtWidgets import QDialog
+
+        from app.ui.midi_range_dialog import MidiRangeDialog
+
+        dialog = MidiRangeDialog(self, title=title, binding=binding, mode=mode)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dialog.wants_default_mapping():
+            self._midi.clear_binding_value_map(target)
+        else:
+            midi_min, midi_max, out_min, out_max = dialog.result_map()
+            self._midi.set_binding_value_map(
+                target,
+                midi_min=midi_min,
+                midi_max=midi_max,
+                out_min=out_min,
+                out_max=out_max,
+            )
+        if is_mixer_fader_target(target):
+            self._sync_mixer_midi_labels()
+
+    def _midi_edit_master_range(self) -> None:
+        for target in (TARGET_MASTER_VOLUME, TARGET_MIXER_FADER_MASTER):
+            if hasattr(self, "_midi") and self._midi.binding_for(target) is not None:
+                self._midi_edit_value_map(
+                    target,
+                    title="Master volume MIDI range",
+                    mode="master_linear",
+                )
+                return
+        if hasattr(self, "_midi") and self._midi_binding_for_master() is None:
+            from PyQt6.QtWidgets import QMessageBox
+
+            QMessageBox.information(
+                self,
+                "MIDI",
+                "Assign Master volume with MIDI Learn first.",
+            )
+
+    def _midi_edit_mixer_fader_range(self, channel_id: str) -> None:
+        target = mixer_fader_target(str(channel_id))
+        self._midi_edit_value_map(
+            target,
+            title="Channel fader MIDI range",
+            mode="fader_db",
+        )
+
     def _on_midi_cc(self, channel: int, cc: int, value: int) -> None:
         if not hasattr(self, "_midi"):
             return
-        vol = max(0.0, min(1.0, int(value) / 127.0))
 
         # Master volume (legacy + mixer master alias)
         for target in (TARGET_MASTER_VOLUME, TARGET_MIXER_FADER_MASTER):
@@ -5950,14 +6032,12 @@ class AudioPlayer(QMainWindow):
                 and binding.number == cc
                 and binding.channel == channel
             ):
+                vol = map_midi_to_master_linear(binding, value)
                 self._on_master_volume_changed(vol)
                 panel = getattr(self, "audio_mixer_panel", None)
                 if panel is not None:
                     panel.master_strip.set_master_volume(vol)
                 return
-
-        # Channel faders: map 0..127 → −∞…+10 dB (same range as StemFader)
-        from app.widgets.stem_fader import STEM_FADER_DB_FLOOR, STEM_FADER_DB_MAX, STEM_FADER_DB_MUTE
 
         for info in self._mixer_channels:
             cid = str(info["id"])
@@ -5970,11 +6050,7 @@ class AudioPlayer(QMainWindow):
                 or binding.channel != channel
             ):
                 continue
-            if int(value) <= 0:
-                db = STEM_FADER_DB_MUTE
-            else:
-                ratio = int(value) / 127.0
-                db = STEM_FADER_DB_FLOOR + ratio * (STEM_FADER_DB_MAX - STEM_FADER_DB_FLOOR)
+            db = map_midi_to_fader_db(binding, value)
             self._set_mixer_channel_fader(cid, db)
             panel = getattr(self, "audio_mixer_panel", None)
             if panel is not None:
@@ -9916,7 +9992,7 @@ class AudioPlayer(QMainWindow):
     def _auto_advance_to_next_track(self) -> None:
         if not self._play_next_playable_track():
             self._range_end_latched = False
-            self.stop()
+            self.stop(stop_samples=False)
 
     def _play_next_playable_track(self) -> bool:
         visible = self.get_visible_playlists()
@@ -10367,7 +10443,7 @@ class AudioPlayer(QMainWindow):
         self.player.pause()
         self.update_track_info_ready()
 
-    def stop(self):
+    def stop(self, *, stop_samples: bool = True):
         if self._stop_fade_active:
             # Second Stop cancels a queued next track but keeps the fade-out.
             self._clear_queued_after_stop_fade(restore_air_identity=True)
@@ -10393,7 +10469,8 @@ class AudioPlayer(QMainWindow):
             self._suppress_range_end = False
             self._pending_transition_fade_ms = 0
             self.player.stop()
-            self._stop_all_aux_channels()
+            if stop_samples:
+                self._stop_all_aux_channels()
             self._set_output_volume(self._playback_volume)
             self._fade_out_started = False
             self._clear_air_spectrum()
@@ -10611,7 +10688,7 @@ class AudioPlayer(QMainWindow):
                 QTimer.singleShot(0, self._auto_advance_to_next_track)
             else:
                 self._range_end_latched = True
-                self.stop()
+                self.stop(stop_samples=False)
         finally:
             self._handling_range_end = False
 

@@ -127,6 +127,7 @@ class MixerChannelStrip(QFrame):
     midiLearnRequested = pyqtSignal(str)
     midiClearRequested = pyqtSignal(str)
     midiLearnCancelRequested = pyqtSignal(str)
+    midiRangeRequested = pyqtSignal(str)
 
     def __init__(
         self,
@@ -434,6 +435,11 @@ class MixerChannelStrip(QFrame):
             clear.triggered.connect(
                 lambda: self.midiClearRequested.emit(self.channel_id)
             )
+            mapping_range = menu.addAction("MIDI range…")
+            mapping_range.setEnabled(self._midi_label is not None)
+            mapping_range.triggered.connect(
+                lambda: self.midiRangeRequested.emit(self.channel_id)
+            )
         global_pos = (
             self.fader.slider.mapToGlobal(pos)
             if self.sender() is self.fader.slider
@@ -452,6 +458,7 @@ class MasterMixerStrip(QFrame):
     midiLearnRequested = pyqtSignal()
     midiClearRequested = pyqtSignal()
     midiLearnCancelRequested = pyqtSignal()
+    midiRangeRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -589,6 +596,9 @@ class MasterMixerStrip(QFrame):
             clear = menu.addAction("Clear MIDI mapping")
             clear.setEnabled(self._midi_label is not None)
             clear.triggered.connect(self.midiClearRequested.emit)
+            mapping_range = menu.addAction("MIDI range…")
+            mapping_range.setEnabled(self._midi_label is not None)
+            mapping_range.triggered.connect(self.midiRangeRequested.emit)
         menu.exec(self.fader.slider.mapToGlobal(pos))
 
 
@@ -615,6 +625,8 @@ class AudioMixerPanel(QFrame):
     masterMidiLearnRequested = pyqtSignal()
     masterMidiClearRequested = pyqtSignal()
     masterMidiLearnCancelRequested = pyqtSignal()
+    masterMidiRangeRequested = pyqtSignal()
+    channelMidiRangeRequested = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -689,6 +701,9 @@ class AudioMixerPanel(QFrame):
         self.master_strip.midiLearnCancelRequested.connect(
             self.masterMidiLearnCancelRequested.emit
         )
+        self.master_strip.midiRangeRequested.connect(
+            self.masterMidiRangeRequested.emit
+        )
 
         master_column = QWidget()
         master_column.setObjectName("mixerMasterColumn")
@@ -742,6 +757,7 @@ class AudioMixerPanel(QFrame):
             strip.midiLearnCancelRequested.connect(
                 self.channelMidiLearnCancelRequested.emit
             )
+            strip.midiRangeRequested.connect(self.channelMidiRangeRequested.emit)
             self._strips[cid] = strip
             self._strips_layout.addWidget(strip)
         self._strips_layout.addStretch(1)

@@ -72,7 +72,7 @@ from app.widgets.playlist_widget import TRACK_MIME
 _MARGIN = 16
 _PAGE_GAP = 20
 _RENDER_CAP = 4096
-_INK_TOOLS = ("pointer", "pen", "highlight", "eraser")
+_INK_TOOLS = ("pointer", "marquee", "pen", "highlight", "eraser")
 _INK_COLORS = (
     ("#c62828", "Red"),
     ("#212121", "Black"),
@@ -165,6 +165,11 @@ class PdfPageCanvas(QWidget):
         self._message = ""
         self._drop_page: int | None = None
         self._selected_id: str | None = None
+        self._selected_ids: set[str] = set()
+        self._marquee_origin: QPointF | None = None
+        self._marquee_rect: QRectF | None = None
+        self._drag_targets: set[str] = set()
+        self._drag_origin_anchors: dict[str, QPointF] = {}
         self._track_info = None
         self._resolve_drop = None
         self._font = _ui_font(10)
@@ -196,11 +201,34 @@ class PdfPageCanvas(QWidget):
         self._cues = cues
         if strokes is not None:
             self._strokes = strokes
-        self._selected_id = None
+        self._clear_selection()
         self._press_cue = None
         self._dragging = False
         self._active_stroke = None
+        self._marquee_origin = None
+        self._marquee_rect = None
         self.update()
+
+    def _clear_selection(self) -> None:
+        self._selected_id = None
+        self._selected_ids.clear()
+
+    def _apply_selection(self, cue_ids: set[str]) -> None:
+        cleaned = {str(cid) for cid in cue_ids if any(c.id == cid for c in self._cues)}
+        self._selected_ids = cleaned
+        if not cleaned:
+            self._selected_id = None
+            return
+        if self._selected_id in cleaned:
+            return
+        self._selected_id = next(iter(cleaned))
+
+    def _select_single(self, cue: ScriptCue | None) -> None:
+        if cue is None:
+            self._clear_selection()
+        else:
+            self._selected_ids = {cue.id}
+            self._selected_id = cue.id
 
     def set_tool(self, tool: str) -> None:
         value = str(tool or "pointer")
@@ -212,6 +240,10 @@ class PdfPageCanvas(QWidget):
         self._active_stroke = None
         self._press_cue = None
         self._dragging = False
+        self._marquee_origin = None
+        self._marquee_rect = None
+        self._drag_targets.clear()
+        self._drag_origin_anchors.clear()
         self.setCursor(self._tool_cursor())
         self.update()
 
@@ -232,7 +264,7 @@ class PdfPageCanvas(QWidget):
     def _tool_cursor(self) -> Qt.CursorShape:
         if self._tool == "eraser":
             return Qt.CursorShape.PointingHandCursor
-        if self._tool in ("pen", "highlight"):
+        if self._tool in ("pen", "highlight", "marquee"):
             return Qt.CursorShape.CrossCursor
         return Qt.CursorShape.ArrowCursor
 
@@ -282,13 +314,14 @@ class PdfPageCanvas(QWidget):
         self.update()
 
     def remove_selected(self) -> None:
-        if not self._selected_id:
+        if not self._selected_ids:
             return
+        drop = set(self._selected_ids)
         before = len(self._cues)
-        self._cues[:] = [cue for cue in self._cues if cue.id != self._selected_id]
+        self._cues[:] = [cue for cue in self._cues if cue.id not in drop]
         if len(self._cues) == before:
             return
-        self._selected_id = None
+        self._clear_selection()
         self._press_cue = None
         self.update()
         self.edited.emit()
@@ -298,7 +331,7 @@ class PdfPageCanvas(QWidget):
         before_strokes = len(self._strokes)
         self._cues[:] = [cue for cue in self._cues if cue.page != page]
         self._strokes[:] = [stroke for stroke in self._strokes if stroke.page != page]
-        self._selected_id = None
+        self._clear_selection()
         self._press_cue = None
         self._active_stroke = None
         if len(self._cues) == before_cues and len(self._strokes) == before_strokes:
@@ -320,7 +353,7 @@ class PdfPageCanvas(QWidget):
             placed.append(cue)
         if not placed:
             return
-        self._selected_id = placed[-1].id
+        self._select_single(placed[-1])
         self.update()
         self.edited.emit()
 
@@ -512,6 +545,33 @@ class PdfPageCanvas(QWidget):
                 best_dy = dy
         return best
 
+    def _cue_bounds(self, cue: ScriptCue, page_rect: QRectF) -> QRectF:
+        anchor, chip, _shown, channel_chip, _channel = self._layout(cue, page_rect)
+        bounds = chip
+        if channel_chip.width() > 1:
+            bounds = bounds.united(channel_chip)
+        line = QRectF(
+            page_rect.left(),
+            anchor.y() - 10.0,
+            page_rect.width(),
+            20.0,
+        )
+        return bounds.united(line)
+
+    def _cues_in_rect(self, area: QRectF) -> set[str]:
+        if area.width() < 1.0 and area.height() < 1.0:
+            return set()
+        norm = area.normalized()
+        hits: set[str] = set()
+        for cue in self._cues:
+            page_rect = self.page_rect(cue.page)
+            if page_rect.width() <= 1 or page_rect.height() <= 1:
+                continue
+            if not norm.intersects(self._cue_bounds(cue, page_rect)):
+                continue
+            hits.add(cue.id)
+        return hits
+
     def _norm_at(self, pos: QPointF) -> tuple[int, float, float] | None:
         page = self._page_at(pos)
         if page is None:
@@ -536,6 +596,14 @@ class PdfPageCanvas(QWidget):
             return
         for index, rect in enumerate(self._pages):
             self._paint_sheet(painter, index, rect)
+        if self._marquee_rect is not None and self._tool == "marquee":
+            box = self._marquee_rect.normalized()
+            accent = QColor(get_token("colors.accent", "#3d7cff"))
+            fill = QColor(accent)
+            fill.setAlpha(48)
+            painter.setPen(QPen(accent, 1, Qt.PenStyle.DashLine))
+            painter.setBrush(fill)
+            painter.drawRect(box)
         if self._message:
             self._paint_message(painter, self._pages[0])
         painter.end()
@@ -563,8 +631,8 @@ class PdfPageCanvas(QWidget):
         ):
             self._paint_stroke(painter, self._active_stroke, rect)
         cues = self._cues_on(page)
-        ordered = [cue for cue in cues if cue.id != self._selected_id]
-        ordered.extend(cue for cue in cues if cue.id == self._selected_id)
+        ordered = [cue for cue in cues if cue.id not in self._selected_ids]
+        ordered.extend(cue for cue in cues if cue.id in self._selected_ids)
         for cue in ordered:
             self._paint_cue(painter, cue, rect)
 
@@ -627,7 +695,7 @@ class PdfPageCanvas(QWidget):
             accent = QColor(get_token("colors.accent_red", "#c45c5c"))
         elif sample:
             accent = QColor("#e0a15a")
-        selected = cue.id == self._selected_id
+        selected = cue.id in self._selected_ids
         if selected:
             accent = QColor("#ff3b3b")
         if sample and not missing:
@@ -692,21 +760,82 @@ class PdfPageCanvas(QWidget):
         painter.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), shown)
         painter.restore()
 
-    def _move_anchor(self, cue: ScriptCue, pos: QPointF) -> None:
-        page = self._page_at(pos, sloppy=True)
+    def _anchor_point(self, cue: ScriptCue) -> QPointF:
+        rect = self.page_rect(cue.page)
+        return QPointF(
+            rect.left() + cue.x * rect.width(),
+            rect.top() + cue.y * rect.height(),
+        )
+
+    def _place_anchor_point(self, cue: ScriptCue, anchor: QPointF) -> None:
+        page = self._page_at(anchor, sloppy=True)
         if page is None:
             page = cue.page
         rect = self.page_rect(page)
         if rect.width() <= 1 or rect.height() <= 1:
             return
         cue.page = page
-        anchor = pos - self._drag_offset
         cue.x = clamp_unit((anchor.x() - rect.left()) / rect.width())
         cue.y = clamp_unit((anchor.y() - rect.top()) / rect.height())
 
+    def _move_anchor(self, cue: ScriptCue, pos: QPointF) -> None:
+        self._place_anchor_point(cue, pos - self._drag_offset)
+
+    def _prepare_drag_targets(self, cue: ScriptCue) -> None:
+        if cue.id in self._selected_ids and len(self._selected_ids) > 1:
+            self._drag_targets = set(self._selected_ids)
+            self._selected_id = cue.id
+        else:
+            self._drag_targets = {cue.id}
+
+    def _raise_cues_for_drag(self, ids: set[str]) -> bool:
+        if not ids:
+            return False
+        picked = [cue for cue in self._cues if cue.id in ids]
+        if not picked:
+            return False
+        rest = [cue for cue in self._cues if cue.id not in ids]
+        ordered = rest + picked
+        if ordered == self._cues:
+            return False
+        self._cues[:] = ordered
+        return True
+
+    def _begin_cue_drag(self, cue: ScriptCue, pos: QPointF) -> None:
+        self._prepare_drag_targets(cue)
+        self._press_cue = cue
+        self._press_pos = pos
+        anchor = self._anchor_point(cue)
+        self._drag_offset = pos - anchor
+        self._dragging = False
+        self._drag_origin_anchors.clear()
+        self._reorder_dirty = self._raise_cues_for_drag(self._drag_targets)
+        self._marquee_origin = None
+        self._marquee_rect = None
+
+    def _move_drag_group(self, pos: QPointF) -> None:
+        if not self._drag_targets:
+            return
+        if not self._drag_origin_anchors:
+            self._drag_origin_anchors = {
+                cue.id: self._anchor_point(cue)
+                for cue in self._cues
+                if cue.id in self._drag_targets
+            }
+        delta = pos - self._press_pos
+        for cue in self._cues:
+            origin = self._drag_origin_anchors.get(cue.id)
+            if origin is None:
+                continue
+            self._place_anchor_point(cue, origin + delta)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.RightButton:
-            if self._tool in ("pen", "highlight", "eraser"):
+            if self._tool in ("pen", "highlight", "eraser", "marquee"):
+                if self._tool == "marquee":
+                    self._marquee_origin = None
+                    self._marquee_rect = None
+                    self.update()
                 event.accept()
                 return
             self._delete_at(event.position())
@@ -716,6 +845,23 @@ class PdfPageCanvas(QWidget):
             return
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         pos = event.position()
+        if self._tool == "marquee":
+            cue = self._hit(pos)
+            if cue is not None and cue.id in self._selected_ids:
+                if len(self._selected_ids) == 1:
+                    self._select_single(cue)
+                self._begin_cue_drag(cue, pos)
+                self.update()
+                event.accept()
+                return
+            self._marquee_origin = pos
+            self._marquee_rect = QRectF(pos, pos)
+            self._press_cue = None
+            self._dragging = False
+            self._drag_targets.clear()
+            self.update()
+            event.accept()
+            return
         if self._tool in ("pen", "highlight"):
             page_point = self._page_point(pos)
             if page_point is None:
@@ -732,7 +878,7 @@ class PdfPageCanvas(QWidget):
                 points=[(x, y)],
                 kind=kind,
             )
-            self._selected_id = None
+            self._select_single(None)
             self.update()
             event.accept()
             return
@@ -744,25 +890,26 @@ class PdfPageCanvas(QWidget):
             return
         cue = self._hit(pos)
         if cue is None:
-            if self._selected_id is not None:
-                self._selected_id = None
+            if self._selected_ids:
+                self._clear_selection()
                 self.update()
             return
-        self._selected_id = cue.id
-        self._press_cue = cue
-        self._press_pos = pos
-        anchor, _chip, _shown, _channel_chip, _channel = self._layout(cue, self.page_rect(cue.page))
-        self._drag_offset = pos - anchor
-        self._dragging = False
-        self._reorder_dirty = False
-        if self._cues and self._cues[-1] is not cue:
-            self._cues.remove(cue)
-            self._cues.append(cue)
-            self._reorder_dirty = True
+        if cue.id not in self._selected_ids:
+            self._select_single(cue)
+        self._begin_cue_drag(cue, pos)
         self.update()
 
     def mouseMoveEvent(self, event):
         pos = event.position()
+        if (
+            self._tool == "marquee"
+            and self._marquee_origin is not None
+            and event.buttons() & Qt.MouseButton.LeftButton
+        ):
+            self._marquee_rect = QRectF(self._marquee_origin, pos).normalized()
+            self.update()
+            event.accept()
+            return
         if self._tool in ("pen", "highlight") and self._active_stroke is not None:
             if event.buttons() & Qt.MouseButton.LeftButton:
                 page_point = self._page_point(pos)
@@ -787,20 +934,69 @@ class PdfPageCanvas(QWidget):
                     return
                 self._dragging = True
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            self._move_anchor(self._press_cue, pos)
+            if len(self._drag_targets) > 1:
+                self._move_drag_group(pos)
+            else:
+                self._move_anchor(self._press_cue, pos)
             self.update()
             return
         if self._tool == "pointer":
+            hit = self._hit(pos)
             self.setCursor(
                 Qt.CursorShape.OpenHandCursor
-                if self._hit(pos) is not None
+                if hit is not None
                 else Qt.CursorShape.ArrowCursor
+            )
+        elif self._tool == "marquee":
+            hit = self._hit(pos)
+            self.setCursor(
+                Qt.CursorShape.OpenHandCursor
+                if hit is not None and hit.id in self._selected_ids
+                else Qt.CursorShape.CrossCursor
             )
         else:
             self.setCursor(self._tool_cursor())
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._press_cue is not None:
+            cue = self._press_cue
+            dragged = self._dragging
+            dirty = dragged or self._reorder_dirty
+            self._press_cue = None
+            self._dragging = False
+            self._drag_targets.clear()
+            self._drag_origin_anchors.clear()
+            self._reorder_dirty = False
+            self.setCursor(self._tool_cursor())
+            if dirty:
+                self.edited.emit()
+            if (
+                not dragged
+                and self._tool == "pointer"
+                and cue.id in self._selected_ids
+                and len(self._selected_ids) == 1
+            ):
+                self.trackFocusRequested.emit(cue.track_id)
+            self.update()
+            event.accept()
+            return
+        if self._tool == "marquee":
+            rect = self._marquee_rect
+            self._marquee_origin = None
+            self._marquee_rect = None
+            if rect is not None:
+                mods = event.modifiers()
+                hits = self._cues_in_rect(rect)
+                if mods & Qt.KeyboardModifier.ShiftModifier:
+                    merged = set(self._selected_ids)
+                    merged.update(hits)
+                    self._apply_selection(merged)
+                else:
+                    self._apply_selection(hits)
+            self.update()
+            event.accept()
             return
         if self._tool in ("pen", "highlight"):
             stroke = self._active_stroke
@@ -817,25 +1013,10 @@ class PdfPageCanvas(QWidget):
                 self.edited.emit()
             event.accept()
             return
-        if self._press_cue is None:
-            return
-        cue = self._press_cue
-        dragged = self._dragging
-        dirty = dragged or self._reorder_dirty
-        self._press_cue = None
-        self._dragging = False
-        self._reorder_dirty = False
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-        if dirty:
-            self.edited.emit()
-        if not dragged:
-            self.trackFocusRequested.emit(cue.track_id)
-        self.update()
-
     def mouseDoubleClickEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton:
             return
-        if self._tool != "pointer":
+        if self._tool not in ("pointer",):
             event.accept()
             return
         cue = self._hit(event.position())
@@ -844,7 +1025,7 @@ class PdfPageCanvas(QWidget):
         self._reorder_dirty = False
         if cue is None:
             return
-        self._selected_id = cue.id
+        self._select_single(cue)
         _anchor, chip, _shown, channel_chip, _channel = self._layout(
             cue, self.page_rect(cue.page)
         )
@@ -856,18 +1037,21 @@ class PdfPageCanvas(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            if self._tool == "pointer":
+            if self._tool in ("pointer", "marquee"):
                 self.remove_selected()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Escape and self._tool != "pointer":
+            if self._tool == "marquee":
+                self._marquee_origin = None
+                self._marquee_rect = None
             self.set_tool("pointer")
             event.accept()
             return
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event):
-        if self._tool != "pointer":
+        if self._tool not in ("pointer",):
             event.accept()
             return
         self._delete_at(QPointF(event.pos()))
@@ -877,7 +1061,7 @@ class PdfPageCanvas(QWidget):
         cue = self._hit(pos)
         if cue is None:
             return
-        self._selected_id = cue.id
+        self._select_single(cue)
         self.remove_selected()
 
     def wheelEvent(self, event):
@@ -1105,6 +1289,11 @@ class PdfScriptView(QWidget):
         self._pointer_btn.setCheckable(True)
         self._pointer_btn.setChecked(True)
         self._pointer_btn.setToolTip("Select and move track marks")
+        self._marquee_btn = self._tool_button("Area", lambda: self._set_ink_tool("marquee"))
+        self._marquee_btn.setCheckable(True)
+        self._marquee_btn.setToolTip(
+            "Drag a rectangle to select several marks. Shift adds to the selection."
+        )
         self._pen_btn = self._tool_button("Pen", lambda: self._set_ink_tool("pen"))
         self._pen_btn.setCheckable(True)
         self._pen_btn.setToolTip("Draw freehand notes or strike-throughs")
@@ -1116,6 +1305,7 @@ class PdfScriptView(QWidget):
         self._eraser_btn.setToolTip("Erase drawings")
         self._ink_tool_buttons = {
             "pointer": self._pointer_btn,
+            "marquee": self._marquee_btn,
             "pen": self._pen_btn,
             "highlight": self._highlight_btn,
             "eraser": self._eraser_btn,
@@ -1158,6 +1348,7 @@ class PdfScriptView(QWidget):
             self._cue_prev_btn.hide()
             self._cue_next_btn.hide()
             self._pointer_btn.hide()
+            self._marquee_btn.hide()
             self._pen_btn.hide()
             self._highlight_btn.hide()
             self._eraser_btn.hide()
@@ -1168,6 +1359,7 @@ class PdfScriptView(QWidget):
             ink_bar.setContentsMargins(0, 0, 0, 0)
             ink_bar.setSpacing(6)
             ink_bar.addWidget(self._pointer_btn)
+            ink_bar.addWidget(self._marquee_btn)
             ink_bar.addWidget(self._pen_btn)
             ink_bar.addWidget(self._highlight_btn)
             ink_bar.addWidget(self._eraser_btn)
@@ -1293,8 +1485,13 @@ class PdfScriptView(QWidget):
                 btn.blockSignals(False)
         if value == "pointer":
             self._hint.setText(
-                "Click a line to load that track. Double-click it for EQ, reverb, and delay. "
-                "Pen / Hi draw notes on the page."
+                "Click a line to load that track. Area selects several marks — drag one to move "
+                "the group. Double-click for EQ. Pen / Hi draw on the page."
+            )
+        elif value == "marquee":
+            self._hint.setText(
+                "Drag a box to select marks (Shift adds). Then drag any selected mark to move "
+                "the group. Delete removes the selection."
             )
         elif value == "pen":
             self._hint.setText("Draw freehand notes or strike-throughs. Right-click cancels.")
@@ -1350,10 +1547,10 @@ class PdfScriptView(QWidget):
         self._mark_armed = True
         point = self._cue_point(cue)
         if point is None:
-            self._canvas._selected_id = cue.id
+            self._canvas._select_single(cue)
             self._canvas.update()
             return False
-        self._canvas._selected_id = cue.id
+        self._canvas._select_single(cue)
         self._canvas.update()
         self._scroll_to_point(point, cue.page)
         return True
@@ -1851,10 +2048,14 @@ class PdfScriptView(QWidget):
         if wanted and current is not None and current.track_id == wanted:
             return
         chosen = self._cue_for_track(wanted) if wanted else None
-        selected = chosen.id if chosen is not None else None
-        if self._canvas._selected_id == selected:
-            return
-        self._canvas._selected_id = selected
+        if chosen is None:
+            if not self._canvas._selected_ids:
+                return
+            self._canvas._clear_selection()
+        else:
+            if self._canvas._selected_ids == {chosen.id}:
+                return
+            self._canvas._select_single(chosen)
         self._canvas.update()
 
     def reveal_track(self, track_id: str) -> bool:
@@ -1867,7 +2068,7 @@ class PdfScriptView(QWidget):
         point = self._cue_point(cue)
         if point is None:
             return False
-        self._canvas._selected_id = cue.id
+        self._canvas._select_single(cue)
         self._canvas.update()
         if not self._point_in_view(point):
             self._scroll_to_point(point, cue.page)
@@ -2167,7 +2368,9 @@ class PdfScriptView(QWidget):
         ink_on_page = sum(1 for stroke in self._strokes if stroke.page == self._page)
         self._clear_btn.setEnabled(on_page > 0 or ink_on_page > 0)
         tool = self._canvas.tool()
-        if tool == "pen":
+        if tool == "marquee":
+            hint = "Box to select; drag a selected mark to move all. Shift+box adds."
+        elif tool == "pen":
             hint = "Draw freehand notes or strike-throughs. Right-click cancels."
         elif tool == "highlight":
             hint = "Highlight text or passages. Switch to Select to move marks."

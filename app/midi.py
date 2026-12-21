@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
@@ -64,11 +64,61 @@ _SCAN_MS = 2000
 MidiKind = Literal["cc", "note"]
 
 
+def _clamp_midi(value: int) -> int:
+    return max(0, min(127, int(value)))
+
+
+def map_midi_to_fader_db(binding: MidiBinding, value: int) -> float:
+    """Map a MIDI value to mixer fader gain in dB."""
+    from app.widgets.stem_fader import (
+        STEM_FADER_DB_FLOOR,
+        STEM_FADER_DB_MAX,
+        STEM_FADER_DB_MUTE,
+    )
+
+    v = _clamp_midi(value)
+    if binding.out_min is None or binding.out_max is None:
+        if v <= 0:
+            return STEM_FADER_DB_MUTE
+        ratio = v / 127.0
+        return STEM_FADER_DB_FLOOR + ratio * (STEM_FADER_DB_MAX - STEM_FADER_DB_FLOOR)
+
+    lo_m = _clamp_midi(binding.midi_min)
+    hi_m = _clamp_midi(binding.midi_max)
+    if hi_m <= lo_m:
+        hi_m = min(127, lo_m + 1)
+    t = (max(lo_m, min(hi_m, v)) - lo_m) / float(hi_m - lo_m)
+    out = float(binding.out_min) + t * (float(binding.out_max) - float(binding.out_min))
+    return max(STEM_FADER_DB_MUTE, min(STEM_FADER_DB_MAX, out))
+
+
+def map_midi_to_master_linear(binding: MidiBinding, value: int) -> float:
+    """Map a MIDI value to master gain (0…1 linear)."""
+    v = _clamp_midi(value)
+    if binding.out_min is None or binding.out_max is None:
+        return max(0.0, min(1.0, v / 127.0))
+
+    lo_m = _clamp_midi(binding.midi_min)
+    hi_m = _clamp_midi(binding.midi_max)
+    if hi_m <= lo_m:
+        hi_m = min(127, lo_m + 1)
+    t = (max(lo_m, min(hi_m, v)) - lo_m) / float(hi_m - lo_m)
+    out = float(binding.out_min) + t * (float(binding.out_max) - float(binding.out_min))
+    return max(0.0, min(1.0, out))
+
+
 @dataclass(frozen=True)
 class MidiBinding:
     channel: int  # 0–15
     number: int  # CC 0–127 or note 0–127
     kind: MidiKind = "cc"
+    midi_min: int = 0
+    midi_max: int = 127
+    out_min: float | None = None
+    out_max: float | None = None
+
+    def has_value_map(self) -> bool:
+        return self.out_min is not None and self.out_max is not None
 
     def to_dict(self) -> dict:
         data: dict = {"channel": int(self.channel), "kind": self.kind}
@@ -76,6 +126,11 @@ class MidiBinding:
             data["note"] = int(self.number)
         else:
             data["cc"] = int(self.number)
+        if self.has_value_map():
+            data["midi_min"] = int(self.midi_min)
+            data["midi_max"] = int(self.midi_max)
+            data["out_min"] = float(self.out_min)  # type: ignore[arg-type]
+            data["out_max"] = float(self.out_max)  # type: ignore[arg-type]
         return data
 
     @classmethod
@@ -97,17 +152,63 @@ class MidiBinding:
             return None
         if not (0 <= number <= 127):
             return None
-        return cls(channel=channel, number=number, kind=kind)
+        out_min: float | None = None
+        out_max: float | None = None
+        if "out_min" in data and "out_max" in data:
+            try:
+                out_min = float(data.get("out_min"))
+                out_max = float(data.get("out_max"))
+            except (TypeError, ValueError):
+                out_min = out_max = None
+        midi_min = 0
+        midi_max = 127
+        if out_min is not None and out_max is not None:
+            try:
+                midi_min = int(data.get("midi_min", 0))
+                midi_max = int(data.get("midi_max", 127))
+            except (TypeError, ValueError):
+                midi_min, midi_max = 0, 127
+            midi_min = _clamp_midi(midi_min)
+            midi_max = _clamp_midi(midi_max)
+            if midi_max <= midi_min:
+                midi_max = min(127, midi_min + 1)
+        return cls(
+            channel=channel,
+            number=number,
+            kind=kind,
+            midi_min=midi_min,
+            midi_max=midi_max,
+            out_min=out_min,
+            out_max=out_max,
+        )
 
     @property
     def cc(self) -> int:
         """Backward-compatible alias used by master volume handler."""
         return self.number
 
-    def label(self) -> str:
+    def label(
+        self,
+        *,
+        value_kind: Literal["fader_db", "master_linear", "plain"] = "plain",
+    ) -> str:
         if self.kind == "note":
-            return f"Note {self.number} · ch {self.channel + 1}"
-        return f"CC {self.number} · ch {self.channel + 1}"
+            base = f"Note {self.number} · ch {self.channel + 1}"
+        else:
+            base = f"CC {self.number} · ch {self.channel + 1}"
+        if not self.has_value_map():
+            return base
+        lo = float(self.out_min)  # type: ignore[arg-type]
+        hi = float(self.out_max)  # type: ignore[arg-type]
+        if value_kind == "master_linear":
+            lo *= 100.0
+            hi *= 100.0
+            span = f"{lo:g}…{hi:g} %"
+        elif value_kind == "fader_db":
+            span = f"{lo:g}…{hi:g} dB"
+        else:
+            span = f"{lo:g}…{hi:g}"
+        return f"{base} · MIDI {self.midi_min}–{self.midi_max} → {span}"
 
 
 # Backward-compatible alias
@@ -269,6 +370,46 @@ class MidiHub(QObject):
         if target in self._bindings:
             del self._bindings[target]
             self.bindingChanged.emit(target)
+
+    def set_binding_value_map(
+        self,
+        target: str,
+        *,
+        midi_min: int,
+        midi_max: int,
+        out_min: float,
+        out_max: float,
+    ) -> bool:
+        binding = self._bindings.get(target)
+        if binding is None:
+            return False
+        lo_m = _clamp_midi(midi_min)
+        hi_m = _clamp_midi(midi_max)
+        if hi_m <= lo_m:
+            hi_m = min(127, lo_m + 1)
+        self._bindings[target] = replace(
+            binding,
+            midi_min=lo_m,
+            midi_max=hi_m,
+            out_min=float(out_min),
+            out_max=float(out_max),
+        )
+        self.bindingChanged.emit(target)
+        return True
+
+    def clear_binding_value_map(self, target: str) -> bool:
+        binding = self._bindings.get(target)
+        if binding is None or not binding.has_value_map():
+            return False
+        self._bindings[target] = replace(
+            binding,
+            midi_min=0,
+            midi_max=127,
+            out_min=None,
+            out_max=None,
+        )
+        self.bindingChanged.emit(target)
+        return True
 
     def _finish_learn(self, binding: MidiBinding) -> None:
         target = self._learn_target
