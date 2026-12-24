@@ -45,7 +45,8 @@ class VideoMixerController(QObject):
             master_volume=float(getattr(window, "_playback_volume", 1.0)),
         )
         self.panel = VideoMixerPanel(self.model, self.media_store)
-        self.output_window = OutputWindow(self.model, self.media_store)
+        self.output_windows: dict[str, OutputWindow] = {}
+        self.output_window = self._ensure_output_window(self.model.primary_output_screen().id)
         self.mapping_window = MappingWindow(self.model, self.media_store)
         self._views_dirty = True
         self.main_splitter: QSplitter | None = None
@@ -92,6 +93,7 @@ class VideoMixerController(QObject):
         self.model.playbackChanged.connect(self._on_playback_changed)
         self.model.outputMappingChanged.connect(self._on_output_mapping_changed)
         self.mapping_window.closed.connect(self._on_mapping_window_closed)
+        self.mapping_window.modeChanged.connect(self._on_mapping_mode_changed)
 
         self._clock = QTimer(self)
         self._clock.setInterval(self._tick_ms)
@@ -114,7 +116,6 @@ class VideoMixerController(QObject):
         self.panel._restore_splitters()
         self.media_store.sync()
         self.refresh_output_screens()
-        self.panel.output_screen_combo.currentIndexChanged.connect(self._on_output_screen_chosen)
         self._schedule_thumb_capture()
 
         shortcut = QShortcut(QKeySequence("Ctrl+Shift+O"), window)
@@ -190,6 +191,7 @@ class VideoMixerController(QObject):
             self._take_queue.clear()
             self._hold_take_for_air = False
             self._views_dirty = True
+            self.refresh_output_screens()
             self.panel.refresh_all()
         finally:
             self._applying_project = False
@@ -313,18 +315,21 @@ class VideoMixerController(QObject):
         outgoing = self.panel.main_gl.capture_current()
         output_outgoing = None
         mapping_outgoing = None
-        if self.output_window.isVisible():
-            output_outgoing = self.output_window.gl_widget.capture_current()
+        output_outgoing = {}
+        for screen_id, window in self.output_windows.items():
+            if window.isVisible():
+                output_outgoing[screen_id] = window.gl_widget.capture_current()
         if self.mapping_window.isVisible():
             mapping_outgoing = self.mapping_window.canvas.capture_current()
         return outgoing, output_outgoing, mapping_outgoing
 
     def _start_program_crossfade(self, outgoing, output_outgoing, mapping_outgoing=None) -> None:
         self.panel.main_gl.start_crossfade(self.model.transition_ms, outgoing)
-        if output_outgoing is not None:
-            self.output_window.gl_widget.start_crossfade(
-                self.model.transition_ms, output_outgoing
-            )
+        if isinstance(output_outgoing, dict):
+            for screen_id, plate in output_outgoing.items():
+                window = self.output_windows.get(screen_id)
+                if window is not None and plate is not None:
+                    window.gl_widget.start_crossfade(self.model.transition_ms, plate)
         if mapping_outgoing is not None:
             self.mapping_window.canvas.start_crossfade(
                 self.model.transition_ms, mapping_outgoing
@@ -411,7 +416,10 @@ class VideoMixerController(QObject):
     def _is_program_crossfading(self) -> bool:
         if self.panel.main_gl.is_crossfading():
             return True
-        if self.output_window.isVisible() and self.output_window.gl_widget.is_crossfading():
+        if any(
+            window.isVisible() and window.gl_widget.is_crossfading()
+            for window in self.output_windows.values()
+        ):
             return True
         if self.mapping_window.isVisible() and self.mapping_window.canvas.is_crossfading():
             return True
@@ -518,108 +526,168 @@ class VideoMixerController(QObject):
         self._begin_visual_fade()
         self._views_dirty = True
 
-    def refresh_output_screens(self) -> None:
-        combo = self.panel.output_screen_combo
+    def _ensure_output_window(self, screen_id: str) -> OutputWindow:
+        window = self.output_windows.get(screen_id)
+        if window is None:
+            window = OutputWindow(self.model, self.media_store, screen_id=screen_id)
+            self.output_windows[screen_id] = window
+        else:
+            window.set_screen_id(screen_id)
+        return window
+
+    def _visible_output_windows(self) -> list[OutputWindow]:
+        return [window for window in self.output_windows.values() if window.isVisible()]
+
+    def _any_output_visible(self) -> bool:
+        return any(window.isVisible() for window in self.output_windows.values())
+
+    def _refresh_output_windows(self) -> None:
+        for window in self._visible_output_windows():
+            window.refresh()
+
+    def _default_monitor_name(self) -> str | None:
         app = QApplication.instance()
         if app is None:
-            return
+            return None
         screens = app.screens()
-        current_data = combo.currentData()
-        preferred = self.model.output_screen_name
-        combo.blockSignals(True)
-        combo.clear()
-        for index, screen in enumerate(screens):
-            geo = screen.geometry()
-            label = f"{screen.name()} ({geo.width()}×{geo.height()})"
-            if screen is app.primaryScreen():
-                label += " · primary"
-            combo.addItem(label, index)
-        # Restore selection by saved name or previous index
-        select = 0
-        if preferred:
-            for i, screen in enumerate(screens):
-                if screen.name() == preferred:
-                    select = i
-                    break
-        elif isinstance(current_data, int) and 0 <= current_data < combo.count():
-            select = current_data
-        else:
-            # Prefer non-primary
-            primary = app.primaryScreen()
-            for i, screen in enumerate(screens):
-                if screen is not primary:
-                    select = i
-                    break
-        if combo.count() > 0:
-            combo.setCurrentIndex(select)
-        combo.blockSignals(False)
+        if not screens:
+            return None
+        primary = app.primaryScreen()
+        for screen in screens:
+            if screen is not primary:
+                return screen.name()
+        return screens[0].name()
+
+    def _ensure_default_monitor_assignment(self) -> None:
+        assigned = {screen.monitor_name for screen in self.model.output_screens if screen.monitor_name}
+        if any(screen.monitor_name for screen in self.model.output_screens):
+            return
+        default = self._default_monitor_name()
+        if default:
+            self.model.primary_output_screen().monitor_name = default
+
+    def refresh_output_screens(self) -> None:
+        if self.mapping_window.isVisible():
+            self.mapping_window.refresh_monitors()
+        live_ids = {screen.id for screen in self.model.output_screens}
+        for screen_id in list(self.output_windows):
+            if screen_id not in live_ids:
+                window = self.output_windows.pop(screen_id)
+                window.hide()
+                window.release()
+        for screen in self.model.output_screens:
+            self._ensure_output_window(screen.id)
+        self.output_window = self._ensure_output_window(self.model.primary_output_screen().id)
+        self._sync_mapping_handles()
 
     def _maybe_refresh_screens(self) -> None:
-        combo = self.panel.output_screen_combo
-        if combo.view().isVisible():
+        if self.mapping_window.isVisible() and self.mapping_window.monitor_combo.view().isVisible():
             return
-        app = QApplication.instance()
-        if app is None:
-            return
-        if combo.count() != len(app.screens()):
-            self.refresh_output_screens()
-
-    def _on_output_screen_chosen(self, _index: int = 0) -> None:
-        app = QApplication.instance()
-        if app is None:
-            return
-        idx = self.selected_output_screen_index()
-        screens = app.screens()
-        if idx is not None and 0 <= idx < len(screens):
-            self.model.output_screen_name = screens[idx].name()
-            self._schedule_save()
+        self.refresh_output_screens()
 
     def selected_output_screen_index(self) -> int | None:
-        data = self.panel.output_screen_combo.currentData()
-        return int(data) if isinstance(data, int) else None
+        app = QApplication.instance()
+        if app is None:
+            return None
+        name = self.model.primary_output_screen().monitor_name
+        if not name:
+            return None
+        for index, screen in enumerate(app.screens()):
+            if screen.name() == name:
+                return index
+        return None
 
     def open_fullscreen_output(self) -> None:
         self.refresh_output_screens()
-        index = self.selected_output_screen_index()
-        self.open_output_on(index)
+        self._ensure_default_monitor_assignment()
+        opened = False
+        try:
+            for screen in self.model.output_screens:
+                window = self._ensure_output_window(screen.id)
+                if window.open_on_monitor(screen.monitor_name):
+                    opened = True
+                    self._sync_mapping_handles()
+            if opened:
+                self._views_dirty = True
+                if not self._clock.isActive():
+                    self._clock.start()
+        except Exception as exc:
+            QMessageBox.warning(self.window, "Video Mixer", f"Cannot open output:\n{exc}")
 
     def open_output_default(self) -> None:
         self.open_fullscreen_output()
 
     def open_output_on(self, screen_index: int | None) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        screens = app.screens()
+        if screen_index is None or screen_index < 0 or screen_index >= len(screens):
+            self.open_fullscreen_output()
+            return
+        monitor_name = screens[screen_index].name()
+        target = self.model.primary_output_screen()
+        for screen in self.model.output_screens:
+            if screen.monitor_name == monitor_name:
+                target = screen
+                break
+        else:
+            target.monitor_name = monitor_name
+        window = self._ensure_output_window(target.id)
         try:
-            self.output_window.open_on_screen(screen_index)
-            self._views_dirty = True
-            if not self._clock.isActive():
-                self._clock.start()
+            if window.open_on_monitor(monitor_name):
+                self._sync_mapping_handles()
+                self._views_dirty = True
+                if not self._clock.isActive():
+                    self._clock.start()
         except Exception as exc:
             QMessageBox.warning(self.window, "Video Mixer", f"Cannot open output:\n{exc}")
 
     def open_mapping_window(self) -> None:
-        self.output_window.gl_widget.show_mapping_handles = True
+        self.refresh_output_screens()
+        self.mapping_window.refresh_monitors()
         self.mapping_window.show()
         self.mapping_window.raise_()
         self.mapping_window.activateWindow()
+        self._sync_mapping_handles()
         self._views_dirty = True
         if not self._clock.isActive():
             self._clock.start()
 
+    def _mapping_edit_active(self) -> bool:
+        """Corner-pin vertices are editable only in the Mapping mode of the editor."""
+        if not self.mapping_window.isVisible():
+            return False
+        return self.mapping_window.mode == "mapping"
+
+    def _sync_mapping_handles(self) -> None:
+        active = self._mapping_edit_active()
+        for window in self.output_windows.values():
+            window.gl_widget.show_mapping_handles = active
+            window.gl_widget.mapping_edit_enabled = active
+            if window.isVisible():
+                window.refresh()
+
+    def _on_mapping_mode_changed(self, _mode: str) -> None:
+        self._sync_mapping_handles()
+        self.mapping_window.canvas.update()
+        self._views_dirty = True
+
     def _on_mapping_window_closed(self) -> None:
-        self.output_window.gl_widget.show_mapping_handles = False
-        if self.output_window.isVisible():
-            self.output_window.refresh()
+        self._sync_mapping_handles()
+        self._refresh_output_windows()
         self._schedule_save()
 
     def _on_output_mapping_changed(self) -> None:
         self._views_dirty = True
+        self.refresh_output_screens()
         if self.mapping_window.isVisible():
             self.mapping_window.refresh()
-        if self.output_window.isVisible():
-            self.output_window.refresh()
+        self._refresh_output_windows()
         self._schedule_save()
 
     def show_output_menu(self) -> None:
-        """Legacy: open fullscreen on selected combo screen."""
+        """Legacy: open fullscreen on assigned mapping monitors."""
         self.open_fullscreen_output()
 
     def _capture_preview_thumb(self) -> None:
@@ -699,7 +767,7 @@ class VideoMixerController(QObject):
         side.setVisible(not collapsed)
         self.expand_btn.setVisible(collapsed)
         if collapsed:
-            output_on = self.output_window.isVisible()
+            output_on = self._any_output_visible()
             if output_on:
                 self.media_store.set_render_suspended(preview=True, all_media=False)
                 if not self._clock.isActive():
@@ -818,8 +886,8 @@ class VideoMixerController(QObject):
             if panel_visible and need_draw:
                 self.panel.refresh_views()
                 self._views_dirty = False
-            if self.output_window.isVisible() and need_draw:
-                self.output_window.refresh()
+            if need_draw:
+                self._refresh_output_windows()
             if self.mapping_window.isVisible() and need_draw:
                 self.mapping_window.refresh()
             if self._hold_take_for_air:
@@ -831,10 +899,8 @@ class VideoMixerController(QObject):
             return
 
         transitioning = self.panel.main_gl.tick_transition(self._tick_ms)
-        if self.output_window.isVisible():
-            transitioning = (
-                self.output_window.gl_widget.tick_transition(self._tick_ms) or transitioning
-            )
+        for window in self._visible_output_windows():
+            transitioning = window.gl_widget.tick_transition(self._tick_ms) or transitioning
         if self.mapping_window.isVisible():
             transitioning = (
                 self.mapping_window.canvas.tick_transition(self._tick_ms) or transitioning
@@ -865,8 +931,8 @@ class VideoMixerController(QObject):
             ):
                 self.panel.update_seek_readout()
 
-        if self.output_window.isVisible() and need_draw:
-            self.output_window.refresh()
+        if need_draw:
+            self._refresh_output_windows()
         if self.mapping_window.isVisible() and need_draw:
             self.mapping_window.refresh()
 
@@ -883,15 +949,16 @@ class VideoMixerController(QObject):
             self.panel.release_gl()
         except Exception:
             pass
-        try:
-            self.output_window.release()
-        except Exception:
-            pass
+        for window in list(self.output_windows.values()):
+            try:
+                window.release()
+            except Exception:
+                pass
+            window.hide()
         try:
             self.mapping_window.release()
         except Exception:
             pass
         self.layer_audio.release_all()
         self.media_store.release_all()
-        self.output_window.hide()
         self.mapping_window.hide()

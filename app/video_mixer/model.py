@@ -20,6 +20,8 @@ LoopTransition = Literal["cut", "fade"]
 DEFAULT_CANVAS_WIDTH = 1920
 DEFAULT_CANVAS_HEIGHT = 1080
 MAX_SCENES = 64
+MAX_OUTPUT_SCREENS = 4
+OUTPUT_SCREEN_COLORS = ("#ffcc33", "#33d6ff", "#ff6b9d", "#7dff6b")
 DEFAULT_LOOP_FADE_MS = 400
 DEFAULT_TRANSITION_MS = 400
 TRANSITION_PRESETS_MS = FADE_PRESETS_MS
@@ -161,6 +163,264 @@ class OutputMapping:
             bl=cls._pair(data, "bl", (0.0, 1.0)),
             enabled=bool(data.get("enabled", True)),
         )
+
+
+def _clamp01(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+@dataclass
+class CropRect:
+    """Normalized source crop of the Main canvas. Full frame = 0,0 → 1,1."""
+
+    left: float = 0.0
+    top: float = 0.0
+    right: float = 1.0
+    bottom: float = 1.0
+
+    def width(self) -> float:
+        return max(0.02, self.right - self.left)
+
+    def height(self) -> float:
+        return max(0.02, self.bottom - self.top)
+
+    def is_full(self, eps: float = 1e-4) -> bool:
+        return (
+            abs(self.left) <= eps
+            and abs(self.top) <= eps
+            and abs(self.right - 1.0) <= eps
+            and abs(self.bottom - 1.0) <= eps
+        )
+
+    def clamp(self) -> None:
+        self.left = _clamp01(self.left)
+        self.top = _clamp01(self.top)
+        self.right = _clamp01(self.right)
+        self.bottom = _clamp01(self.bottom)
+        if self.right < self.left + 0.02:
+            self.right = min(1.0, self.left + 0.02)
+            self.left = max(0.0, self.right - 0.02)
+        if self.bottom < self.top + 0.02:
+            self.bottom = min(1.0, self.top + 0.02)
+            self.top = max(0.0, self.bottom - 0.02)
+
+    def contains(self, other: CropRect, eps: float = 1e-4) -> bool:
+        return (
+            self.left <= other.left + eps
+            and self.top <= other.top + eps
+            and self.right >= other.right - eps
+            and self.bottom >= other.bottom - eps
+        )
+
+    def equals(self, other: CropRect, eps: float = 1e-4) -> bool:
+        return (
+            abs(self.left - other.left) <= eps
+            and abs(self.top - other.top) <= eps
+            and abs(self.right - other.right) <= eps
+            and abs(self.bottom - other.bottom) <= eps
+        )
+
+    def translate(self, dx: float, dy: float) -> None:
+        width = self.right - self.left
+        height = self.bottom - self.top
+        self.left += float(dx)
+        self.right += float(dx)
+        self.top += float(dy)
+        self.bottom += float(dy)
+        if self.left < 0.0:
+            self.right -= self.left
+            self.left = 0.0
+        if self.top < 0.0:
+            self.bottom -= self.top
+            self.top = 0.0
+        if self.right > 1.0:
+            self.left -= self.right - 1.0
+            self.right = 1.0
+        if self.bottom > 1.0:
+            self.top -= self.bottom - 1.0
+            self.bottom = 1.0
+        self.left = max(0.0, self.left)
+        self.top = max(0.0, self.top)
+        self.right = min(1.0, max(self.left + width, self.right))
+        self.bottom = min(1.0, max(self.top + height, self.bottom))
+        self.clamp()
+
+    def scale_about_center(self, factor_x: float, factor_y: float | None = None) -> None:
+        fy = float(factor_x if factor_y is None else factor_y)
+        fx = max(0.05, float(factor_x))
+        fy = max(0.05, fy)
+        cx = (self.left + self.right) / 2.0
+        cy = (self.top + self.bottom) / 2.0
+        half_w = max(0.01, (self.right - self.left) * fx / 2.0)
+        half_h = max(0.01, (self.bottom - self.top) * fy / 2.0)
+        self.left = cx - half_w
+        self.right = cx + half_w
+        self.top = cy - half_h
+        self.bottom = cy + half_h
+        self.clamp()
+
+    def intersection(self, other: CropRect) -> CropRect | None:
+        left = max(self.left, other.left)
+        top = max(self.top, other.top)
+        right = min(self.right, other.right)
+        bottom = min(self.bottom, other.bottom)
+        if right - left <= 1e-4 or bottom - top <= 1e-4:
+            return None
+        return CropRect(left, top, right, bottom)
+
+    def to_dict(self) -> dict:
+        return {
+            "left": self.left,
+            "top": self.top,
+            "right": self.right,
+            "bottom": self.bottom,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> CropRect:
+        if not isinstance(data, dict):
+            return cls()
+        crop = cls(
+            left=float(data.get("left", 0.0)),
+            top=float(data.get("top", 0.0)),
+            right=float(data.get("right", 1.0)),
+            bottom=float(data.get("bottom", 1.0)),
+        )
+        crop.clamp()
+        return crop
+
+
+@dataclass
+class ArrangeRect:
+    """Tile placement in the Map window, normalized 0..1 like macOS Displays."""
+
+    x: float = 0.03
+    y: float = 0.06
+    w: float = 0.94
+    h: float = 0.88
+
+    def clamp(self) -> None:
+        self.w = max(0.16, min(1.0, float(self.w)))
+        self.h = max(0.16, min(1.0, float(self.h)))
+        self.x = max(0.0, min(1.0 - self.w, float(self.x)))
+        self.y = max(0.0, min(1.0 - self.h, float(self.y)))
+
+    def to_dict(self) -> dict:
+        return {"x": self.x, "y": self.y, "w": self.w, "h": self.h}
+
+    @classmethod
+    def from_dict(cls, data: dict | None, *, index: int = 0) -> ArrangeRect:
+        if not isinstance(data, dict):
+            return cls.default_for_index(index)
+        rect = cls(
+            x=float(data.get("x", 0.04)),
+            y=float(data.get("y", 0.08)),
+            w=float(data.get("w", 0.92)),
+            h=float(data.get("h", 0.84)),
+        )
+        rect.clamp()
+        return rect
+
+    @classmethod
+    def default_for_index(cls, index: int) -> ArrangeRect:
+        slots = (
+            (0.03, 0.06, 0.94, 0.88),
+            (0.51, 0.08, 0.46, 0.84),
+            (0.03, 0.52, 0.46, 0.42),
+            (0.51, 0.52, 0.46, 0.42),
+        )
+        x, y, w, h = slots[max(0, min(index, len(slots) - 1))]
+        rect = cls(x=x, y=y, w=w, h=h)
+        rect.clamp()
+        return rect
+
+
+@dataclass
+class OutputScreen:
+    """One physical mapping output: monitor, crop, warp, and Map-window tile."""
+
+    id: str
+    name: str
+    monitor_name: str | None = None
+    mapping: OutputMapping = field(default_factory=OutputMapping.identity)
+    crop: CropRect = field(default_factory=CropRect)
+    arrange: ArrangeRect = field(default_factory=ArrangeRect)
+    color: str = OUTPUT_SCREEN_COLORS[0]
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "monitor_name": self.monitor_name,
+            "mapping": self.mapping.to_dict(),
+            "crop": self.crop.to_dict(),
+            "arrange": self.arrange.to_dict(),
+            "color": self.color,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict, *, index: int = 0) -> OutputScreen | None:
+        if not isinstance(data, dict):
+            return None
+        color = data.get("color")
+        if not isinstance(color, str) or not color:
+            color = OUTPUT_SCREEN_COLORS[index % len(OUTPUT_SCREEN_COLORS)]
+        monitor = data.get("monitor_name")
+        if isinstance(monitor, str) and not monitor:
+            monitor = None
+        if not isinstance(monitor, str):
+            monitor = None
+        name = data.get("name")
+        if not isinstance(name, str) or not name.strip():
+            name = f"Screen {index + 1}"
+        return cls(
+            id=str(data.get("id") or _new_id()),
+            name=name.strip(),
+            monitor_name=monitor,
+            mapping=OutputMapping.from_dict(data.get("mapping")),
+            crop=CropRect.from_dict(data.get("crop")),
+            arrange=ArrangeRect.from_dict(data.get("arrange"), index=index),
+            color=color,
+        )
+
+    @classmethod
+    def create(cls, index: int, *, monitor_name: str | None = None) -> OutputScreen:
+        return cls(
+            id=_new_id(),
+            name=f"Screen {index + 1}",
+            monitor_name=monitor_name,
+            mapping=OutputMapping.identity(),
+            crop=CropRect(),
+            arrange=ArrangeRect.default_for_index(index),
+            color=OUTPUT_SCREEN_COLORS[index % len(OUTPUT_SCREEN_COLORS)],
+        )
+
+
+def blend_fades_for_screen(screen: OutputScreen, screens: list[OutputScreen]) -> dict[str, float]:
+    """Auto edge-blend widths from partial crop overlap with neighbouring screens."""
+    fades = {"left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0}
+    crop = screen.crop
+    for other in screens:
+        if other.id == screen.id:
+            continue
+        if crop.equals(other.crop) or crop.contains(other.crop) or other.crop.contains(crop):
+            continue
+        overlap = crop.intersection(other.crop)
+        if overlap is None:
+            continue
+        width = crop.width()
+        height = crop.height()
+        if abs(overlap.left - crop.left) <= 1e-4 and overlap.right < crop.right - 1e-4:
+            fades["left"] = max(fades["left"], (overlap.right - overlap.left) / width)
+        if abs(overlap.right - crop.right) <= 1e-4 and overlap.left > crop.left + 1e-4:
+            fades["right"] = max(fades["right"], (overlap.right - overlap.left) / width)
+        if abs(overlap.top - crop.top) <= 1e-4 and overlap.bottom < crop.bottom - 1e-4:
+            fades["top"] = max(fades["top"], (overlap.bottom - overlap.top) / height)
+        if abs(overlap.bottom - crop.bottom) <= 1e-4 and overlap.top > crop.top + 1e-4:
+            fades["bottom"] = max(fades["bottom"], (overlap.bottom - overlap.top) / height)
+    for key, value in list(fades.items()):
+        fades[key] = max(0.0, min(0.95, value))
+    return fades
 
 
 @dataclass
@@ -309,8 +569,9 @@ class MixerModel(QObject):
         self.program_look: Scene | None = None
         self.capture_program_look()
         self.selected_layer_id: str | None = None
-        self.output_screen_name: str | None = None
-        self.output_mapping: OutputMapping = OutputMapping.identity()
+        first_screen = OutputScreen.create(0)
+        self.output_screens: list[OutputScreen] = [first_screen]
+        self.selected_output_screen_id: str = first_screen.id
         self.panel_collapsed: bool = False
         self.panel_width: int = 360
         self.transition_ms: int = DEFAULT_TRANSITION_MS
@@ -669,23 +930,191 @@ class MixerModel(QObject):
                 setattr(t, key, float(value))
         self.layerTransformChanged.emit(layer_id)
 
+    def output_screen_by_id(self, screen_id: str | None) -> OutputScreen | None:
+        if not screen_id:
+            return None
+        for screen in self.output_screens:
+            if screen.id == screen_id:
+                return screen
+        return None
+
+    def selected_output_screen(self) -> OutputScreen:
+        screen = self.output_screen_by_id(self.selected_output_screen_id)
+        if screen is not None:
+            return screen
+        if not self.output_screens:
+            created = OutputScreen.create(0)
+            self.output_screens = [created]
+        self.selected_output_screen_id = self.output_screens[0].id
+        return self.output_screens[0]
+
+    def primary_output_screen(self) -> OutputScreen:
+        return self.output_screens[0] if self.output_screens else self.selected_output_screen()
+
+    @property
+    def output_mapping(self) -> OutputMapping:
+        return self.selected_output_screen().mapping
+
+    @output_mapping.setter
+    def output_mapping(self, mapping: OutputMapping) -> None:
+        self.selected_output_screen().mapping = mapping
+
+    @property
+    def output_screen_name(self) -> str | None:
+        return self.primary_output_screen().monitor_name
+
+    @output_screen_name.setter
+    def output_screen_name(self, name: str | None) -> None:
+        self.primary_output_screen().monitor_name = name
+
+    def select_output_screen(self, screen_id: str) -> None:
+        if self.output_screen_by_id(screen_id) is None:
+            return
+        if self.selected_output_screen_id == screen_id:
+            return
+        self.selected_output_screen_id = screen_id
+        self.outputMappingChanged.emit()
+        self.changed.emit()
+
+    def add_output_screen(self) -> OutputScreen | None:
+        if len(self.output_screens) >= MAX_OUTPUT_SCREENS:
+            return None
+        screen = OutputScreen.create(len(self.output_screens))
+        self.output_screens.append(screen)
+        self.selected_output_screen_id = screen.id
+        self.outputMappingChanged.emit()
+        self.changed.emit()
+        return screen
+
+    def remove_output_screen(self, screen_id: str | None = None) -> bool:
+        if len(self.output_screens) <= 1:
+            return False
+        target_id = screen_id or self.selected_output_screen_id
+        if self.output_screen_by_id(target_id) is None:
+            return False
+        self.output_screens = [s for s in self.output_screens if s.id != target_id]
+        if self.selected_output_screen_id == target_id:
+            self.selected_output_screen_id = self.output_screens[0].id
+        self.outputMappingChanged.emit()
+        self.changed.emit()
+        return True
+
+    def set_output_screen_monitor(self, screen_id: str, monitor_name: str | None) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        if monitor_name:
+            for other in self.output_screens:
+                if other.id != screen_id and other.monitor_name == monitor_name:
+                    other.monitor_name = None
+        screen.monitor_name = monitor_name or None
+        self.changed.emit()
+        self.outputMappingChanged.emit()
+
+    def set_output_screen_crop(self, screen_id: str, crop: CropRect) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        crop.clamp()
+        screen.crop = crop
+        self.outputMappingChanged.emit()
+
+    def translate_output_screen_crop(self, screen_id: str, dx: float, dy: float) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        screen.crop.translate(dx, dy)
+        self.outputMappingChanged.emit()
+
+    def scale_output_screen_crop(self, screen_id: str, factor_x: float, factor_y: float | None = None) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        screen.crop.scale_about_center(factor_x, factor_y)
+        self.outputMappingChanged.emit()
+
+    def reset_output_screen_crop(self, screen_id: str | None = None) -> None:
+        screen = self.output_screen_by_id(screen_id) or self.selected_output_screen()
+        screen.crop = CropRect()
+        self.outputMappingChanged.emit()
+        self.changed.emit()
+
+    def set_output_screen_arrange(self, screen_id: str, arrange: ArrangeRect) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        arrange.clamp()
+        screen.arrange = arrange
+        self.changed.emit()
+
+    def assigned_monitor_names(self) -> list[str]:
+        names: list[str] = []
+        for screen in self.output_screens:
+            if screen.monitor_name and screen.monitor_name not in names:
+                names.append(screen.monitor_name)
+        return names
+
     def set_output_mapping(self, mapping: OutputMapping, *, emit_changed: bool = True) -> None:
-        self.output_mapping = mapping
+        self.set_output_screen_mapping(
+            self.selected_output_screen_id, mapping, emit_changed=emit_changed
+        )
+
+    def set_output_screen_mapping(
+        self, screen_id: str | None, mapping: OutputMapping, *, emit_changed: bool = True
+    ) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        screen.mapping = mapping
         self.outputMappingChanged.emit()
         if emit_changed:
             self.changed.emit()
 
     def update_output_mapping_corner(self, index: int, x: float, y: float) -> None:
-        self.output_mapping.set_corner(index, x, y)
+        self.update_output_screen_mapping_corner(
+            self.selected_output_screen_id, index, x, y
+        )
+
+    def update_output_screen_mapping_corner(
+        self,
+        screen_id: str | None,
+        index: int,
+        x: float,
+        y: float,
+        *,
+        clamp: bool = True,
+    ) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        if clamp:
+            x = _clamp01(x)
+            y = _clamp01(y)
+        screen.mapping.enabled = True
+        screen.mapping.set_corner(index, x, y)
         self.outputMappingChanged.emit()
 
     def reset_output_mapping(self) -> None:
-        self.output_mapping.reset()
+        self.reset_output_screen_mapping(self.selected_output_screen_id)
+
+    def reset_output_screen_mapping(self, screen_id: str | None = None) -> None:
+        screen = self.output_screen_by_id(screen_id) or self.selected_output_screen()
+        screen.mapping = OutputMapping.identity()
         self.outputMappingChanged.emit()
         self.changed.emit()
 
     def scale_output_mapping(self, factor: float) -> None:
-        self.output_mapping.scale_about_center(factor)
+        self.scale_output_screen_mapping(self.selected_output_screen_id, factor)
+
+    def scale_output_screen_mapping(self, screen_id: str | None, factor: float) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        mapping = screen.mapping
+        mapping.enabled = True
+        mapping.scale_about_center(factor)
+        corners = [(_clamp01(x), _clamp01(y)) for x, y in mapping.corners()]
+        mapping.tl, mapping.tr, mapping.br, mapping.bl = corners  # type: ignore[misc]
         self.outputMappingChanged.emit()
 
     def scale_output_mapping_x(self, factor: float) -> None:
@@ -697,7 +1126,23 @@ class MixerModel(QObject):
         self.outputMappingChanged.emit()
 
     def translate_output_mapping(self, dx: float, dy: float) -> None:
-        self.output_mapping.translate(dx, dy)
+        self.translate_output_screen_mapping(self.selected_output_screen_id, dx, dy)
+
+    def translate_output_screen_mapping(
+        self, screen_id: str | None, dx: float, dy: float
+    ) -> None:
+        screen = self.output_screen_by_id(screen_id)
+        if screen is None:
+            return
+        mapping = screen.mapping
+        xs = [pt[0] for pt in mapping.corners()]
+        ys = [pt[1] for pt in mapping.corners()]
+        dx = max(-min(xs), min(1.0 - max(xs), float(dx)))
+        dy = max(-min(ys), min(1.0 - max(ys), float(dy)))
+        if abs(dx) <= 1e-6 and abs(dy) <= 1e-6:
+            return
+        mapping.enabled = True
+        mapping.translate(dx, dy)
         self.outputMappingChanged.emit()
 
     def set_playback(self, layer_id: str, mode: PlaybackMode) -> None:
@@ -751,8 +1196,10 @@ class MixerModel(QObject):
             "preview_scene_id": self.preview_scene_id,
             "active_scene_id": self.preview_scene_id,
             "selected_layer_id": self.selected_layer_id,
-            "output_screen_name": self.output_screen_name,
-            "output_mapping": self.output_mapping.to_dict(),
+            "output_screen_name": self.primary_output_screen().monitor_name,
+            "output_mapping": self.primary_output_screen().mapping.to_dict(),
+            "output_screens": [screen.to_dict() for screen in self.output_screens],
+            "selected_output_screen_id": self.selected_output_screen_id,
             "panel_collapsed": self.panel_collapsed,
             "panel_width": self.panel_width,
             "transition_ms": self.transition_ms,
@@ -766,10 +1213,7 @@ class MixerModel(QObject):
     def load_dict(self, data: dict) -> None:
         self.canvas_width = int(data.get("canvas_width", DEFAULT_CANVAS_WIDTH))
         self.canvas_height = int(data.get("canvas_height", DEFAULT_CANVAS_HEIGHT))
-        self.output_screen_name = data.get("output_screen_name")
-        if isinstance(self.output_screen_name, str) and not self.output_screen_name:
-            self.output_screen_name = None
-        self.output_mapping = OutputMapping.from_dict(data.get("output_mapping"))
+        self._load_output_screens(data)
         self.panel_collapsed = bool(data.get("panel_collapsed", False))
         self.panel_width = int(data.get("panel_width", 360))
         self.transition_ms = max(0, min(10000, int(data.get("transition_ms", DEFAULT_TRANSITION_MS))))
@@ -833,6 +1277,36 @@ class MixerModel(QObject):
         if self.preview_scene_id:
             self.sceneActivated.emit(self.preview_scene_id)
         self.layerSelected.emit(self.selected_layer_id)
+
+    def _load_output_screens(self, data: dict) -> None:
+        screens: list[OutputScreen] = []
+        raw = data.get("output_screens")
+        if isinstance(raw, list):
+            for index, item in enumerate(raw[:MAX_OUTPUT_SCREENS]):
+                screen = OutputScreen.from_dict(item, index=index) if isinstance(item, dict) else None
+                if screen is not None:
+                    screens.append(screen)
+        if not screens:
+            legacy_name = data.get("output_screen_name")
+            if isinstance(legacy_name, str) and not legacy_name:
+                legacy_name = None
+            if not isinstance(legacy_name, str):
+                legacy_name = None
+            screen = OutputScreen.create(0, monitor_name=legacy_name)
+            screen.mapping = OutputMapping.from_dict(data.get("output_mapping"))
+            screens = [screen]
+        used_monitors: set[str] = set()
+        for screen in screens:
+            if screen.monitor_name and screen.monitor_name in used_monitors:
+                screen.monitor_name = None
+            elif screen.monitor_name:
+                used_monitors.add(screen.monitor_name)
+        self.output_screens = screens
+        selected = data.get("selected_output_screen_id")
+        if isinstance(selected, str) and any(s.id == selected for s in screens):
+            self.selected_output_screen_id = selected
+        else:
+            self.selected_output_screen_id = screens[0].id
 
     def save(self, path: Path | None = None) -> None:
         path = path or get_config_path("video_mixer.json")

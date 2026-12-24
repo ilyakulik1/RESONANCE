@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt, QPointF, QRectF, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QImage,
+    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPaintEvent,
@@ -16,10 +17,11 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import QWidget
 
 from app.video_mixer.compositor import layer_aabb, layer_corners
+from app.video_mixer.model import OutputMapping
 
 if TYPE_CHECKING:
     from app.video_mixer.media_store import MediaStore
-    from app.video_mixer.model import MixerModel
+    from app.video_mixer.model import MixerModel, OutputScreen
 
 _HANDLE = 8.0
 
@@ -318,60 +320,197 @@ def letterbox_norm_corners(model: MixerModel, width: int, height: int) -> list[t
     ]
 
 
+def letterbox_plate_rect(plate: QPixmap, width: int, height: int) -> QRectF:
+    vw = float(max(1, width))
+    vh = float(max(1, height))
+    pw = float(max(1, plate.width()))
+    ph = float(max(1, plate.height()))
+    scale = min(vw / pw, vh / ph)
+    dw = pw * scale
+    dh = ph * scale
+    return QRectF((vw - dw) / 2.0, (vh - dh) / 2.0, dw, dh)
+
+
+def letterbox_plate_norm_corners(plate: QPixmap, width: int, height: int) -> list[tuple[float, float]]:
+    rect = letterbox_plate_rect(plate, width, height)
+    vw = float(max(1, width))
+    vh = float(max(1, height))
+    return [
+        (rect.left() / vw, rect.top() / vh),
+        (rect.right() / vw, rect.top() / vh),
+        (rect.right() / vw, rect.bottom() / vh),
+        (rect.left() / vw, rect.bottom() / vh),
+    ]
+
+
+def letterbox_aspect_norm_corners(aspect: float, width: int, height: int) -> list[tuple[float, float]]:
+    """Normalized corners of a picture of the given aspect letterboxed in a viewport."""
+    vw = float(max(1, width))
+    vh = float(max(1, height))
+    aspect = max(1e-6, float(aspect))
+    scale = min(vw / aspect, vh)
+    dw = aspect * scale
+    dh = scale
+    left = (vw - dw) / 2.0
+    top = (vh - dh) / 2.0
+    return [
+        (left / vw, top / vh),
+        ((left + dw) / vw, top / vh),
+        ((left + dw) / vw, (top + dh) / vh),
+        (left / vw, (top + dh) / vh),
+    ]
+
+
+def crop_plate(plate: QPixmap, crop) -> QPixmap:
+    if plate.isNull() or crop is None or crop.is_full():
+        return plate
+    pw = max(1, plate.width())
+    ph = max(1, plate.height())
+    x = int(round(crop.left * pw))
+    y = int(round(crop.top * ph))
+    r = int(round(crop.right * pw))
+    b = int(round(crop.bottom * ph))
+    x = max(0, min(pw - 1, x))
+    y = max(0, min(ph - 1, y))
+    r = max(x + 1, min(pw, r))
+    b = max(y + 1, min(ph, b))
+    return plate.copy(x, y, r - x, b - y)
+
+
+def apply_edge_blend(plate: QPixmap, fades: dict[str, float]) -> QPixmap:
+    if plate.isNull():
+        return plate
+    left = float(fades.get("left", 0.0))
+    right = float(fades.get("right", 0.0))
+    top = float(fades.get("top", 0.0))
+    bottom = float(fades.get("bottom", 0.0))
+    if left <= 1e-4 and right <= 1e-4 and top <= 1e-4 and bottom <= 1e-4:
+        return plate
+    w = max(1, plate.width())
+    h = max(1, plate.height())
+    image = plate.toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    mask = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+    mask.fill(QColor(255, 255, 255, 255))
+    mp = QPainter(mask)
+    mp.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+
+    def _fade_x(start: float, end: float, from_alpha: int, to_alpha: int) -> None:
+        gradient = QLinearGradient(start, 0.0, end, 0.0)
+        gradient.setColorAt(0.0, QColor(255, 255, 255, from_alpha))
+        gradient.setColorAt(1.0, QColor(255, 255, 255, to_alpha))
+        mp.fillRect(QRectF(min(start, end), 0.0, abs(end - start), float(h)), gradient)
+
+    def _fade_y(start: float, end: float, from_alpha: int, to_alpha: int) -> None:
+        gradient = QLinearGradient(0.0, start, 0.0, end)
+        gradient.setColorAt(0.0, QColor(255, 255, 255, from_alpha))
+        gradient.setColorAt(1.0, QColor(255, 255, 255, to_alpha))
+        mp.fillRect(QRectF(0.0, min(start, end), float(w), abs(end - start)), gradient)
+
+    if left > 1e-4:
+        _fade_x(0.0, left * w, 0, 255)
+    if right > 1e-4:
+        _fade_x(w * (1.0 - right), float(w), 255, 0)
+    if top > 1e-4:
+        _fade_y(0.0, top * h, 0, 255)
+    if bottom > 1e-4:
+        _fade_y(h * (1.0 - bottom), float(h), 255, 0)
+    mp.end()
+    painter = QPainter(image)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+    painter.drawImage(0, 0, mask)
+    painter.end()
+    return QPixmap.fromImage(image)
+
+
+def prepare_screen_plate(canvas_plate: QPixmap, screen: OutputScreen, screens: list[OutputScreen]) -> QPixmap:
+    from app.video_mixer.model import blend_fades_for_screen
+
+    cropped = crop_plate(canvas_plate, screen.crop)
+    return apply_edge_blend(cropped, blend_fades_for_screen(screen, screens))
+
+
+def render_program_plate(model: MixerModel, media_store: MediaStore, target: QPixmap | None = None) -> QPixmap:
+    """Program look at canvas resolution (fills the pixmap, no letterbox)."""
+    cw = max(1, int(model.canvas_width))
+    ch = max(1, int(model.canvas_height))
+    plate = target
+    if plate is None or plate.isNull() or plate.width() != cw or plate.height() != ch:
+        plate = QPixmap(cw, ch)
+    plate.fill(QColor("#000000"))
+    painter = QPainter(plate)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scene = model.program_scene()
+    if scene is not None:
+        for layer in scene.layers:
+            if not layer.visible or layer.file_missing:
+                continue
+            media = media_store.get(layer.id)
+            if media is None or media.width <= 0:
+                continue
+            t = layer.transform
+            painter.save()
+            painter.translate(t.x, t.y)
+            painter.rotate(t.rotation)
+            painter.scale(t.scale_x, t.scale_y)
+            painter.translate(-t.anchor_x * media.width, -t.anchor_y * media.height)
+            if media.pixmap is not None and not media.pixmap.isNull():
+                painter.drawPixmap(0, 0, media.pixmap)
+            elif media.frame is not None:
+                image = frame_to_qimage(media.frame)
+                if image is not None and not image.isNull():
+                    painter.drawImage(0, 0, image)
+            painter.restore()
+    painter.end()
+    return plate
+
+
 class OutputGLWidget(MainGLWidget):
     """Physical output with Main crossfade and optional projection mapping warp."""
 
-    def __init__(self, model: MixerModel, media_store: MediaStore, parent=None):
+    def __init__(
+        self,
+        model: MixerModel,
+        media_store: MediaStore,
+        parent=None,
+        *,
+        screen_id: str | None = None,
+    ):
         super().__init__(model, media_store, parent)
         self.show_mapping_handles = False
+        self.mapping_edit_enabled = False
+        self.screen_id = screen_id
         self._canvas_plate: QPixmap | None = None
+        self._screen_plate: QPixmap | None = None
+        self._map_drag_mode: str | None = None
+        self._map_drag_corner: int | None = None
+        self._map_drag_start: QPointF | None = None
+        self._map_drag_corners: list[tuple[float, float]] | None = None
+        self._map_hover_cursor: Qt.CursorShape | None = None
+        self.setMouseTracking(True)
+
+    def output_screen(self) -> OutputScreen:
+        screen = self.model.output_screen_by_id(self.screen_id)
+        return screen or self.model.primary_output_screen()
 
     def _render_canvas_content(self, target: QPixmap | None = None) -> QPixmap:
         """Program look at canvas resolution (fills the pixmap, no letterbox)."""
-        cw = max(1, int(self.model.canvas_width))
-        ch = max(1, int(self.model.canvas_height))
-        plate = target
-        if plate is None or plate.isNull() or plate.width() != cw or plate.height() != ch:
-            plate = QPixmap(cw, ch)
-        plate.fill(QColor("#000000"))
-        painter = QPainter(plate)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        scene = self._paint_scene()
-        if scene is not None:
-            for layer in scene.layers:
-                if not layer.visible or layer.file_missing:
-                    continue
-                media = self.media_store.get(layer.id)
-                if media is None or media.width <= 0:
-                    continue
-                t = layer.transform
-                painter.save()
-                painter.translate(t.x, t.y)
-                painter.rotate(t.rotation)
-                painter.scale(t.scale_x, t.scale_y)
-                painter.translate(-t.anchor_x * media.width, -t.anchor_y * media.height)
-                if media.pixmap is not None and not media.pixmap.isNull():
-                    painter.drawPixmap(0, 0, media.pixmap)
-                elif media.frame is not None:
-                    image = frame_to_qimage(media.frame)
-                    if image is not None and not image.isNull():
-                        painter.drawImage(0, 0, image)
-                painter.restore()
-        painter.end()
-        return plate
+        return render_program_plate(self.model, self.media_store, target)
+
+    def _screen_content(self, canvas_plate: QPixmap) -> QPixmap:
+        return prepare_screen_plate(canvas_plate, self.output_screen(), self.model.output_screens)
 
     def _draw_mapped(self, painter: QPainter, plate: QPixmap) -> None:
         from PyQt6.QtGui import QPolygonF, QTransform
 
-        mapping = self.model.output_mapping
+        screen = self.output_screen()
+        mapping = screen.mapping
         vw = max(1, self.width())
         vh = max(1, self.height())
         if plate.isNull():
             return
         if not mapping.enabled or mapping.is_identity():
-            scale, ox, oy = view_params(self.model, vw, vh)
-            dest = QRectF(ox, oy, self.model.canvas_width * scale, self.model.canvas_height * scale)
+            dest = letterbox_plate_rect(plate, vw, vh)
             painter.drawPixmap(dest.toRect(), plate)
             return
 
@@ -393,23 +532,170 @@ class OutputGLWidget(MainGLWidget):
         painter.drawPixmap(0, 0, plate)
         painter.restore()
 
-    def _draw_mapping_overlay(self, painter: QPainter) -> None:
-        mapping = self.model.output_mapping
+    def _base_mapping_corners(self) -> list[tuple[float, float]]:
+        """Normalized quad of the unwarped (letterboxed) picture inside the output."""
         vw = max(1, self.width())
         vh = max(1, self.height())
-        corners = mapping.corners() if (mapping.enabled and not mapping.is_identity()) else letterbox_norm_corners(
-            self.model, vw, vh
-        )
-        pts = [QPointF(x * vw, y * vh) for x, y in corners]
-        pen = QPen(QColor("#ffcc33"))
+        plate = self._screen_plate
+        if plate is not None and not plate.isNull() and plate.width() > 0 and plate.height() > 0:
+            return letterbox_plate_norm_corners(plate, vw, vh)
+        screen = self.output_screen()
+        cw = float(max(1, self.model.canvas_width))
+        ch = float(max(1, self.model.canvas_height))
+        aspect = (cw * screen.crop.width()) / max(1e-6, ch * screen.crop.height())
+        return letterbox_aspect_norm_corners(aspect, vw, vh)
+
+    def _mapping_corners(self) -> list[tuple[float, float]]:
+        """Editable quad corners (normalized to the output widget)."""
+        mapping = self.output_screen().mapping
+        if mapping.enabled and not mapping.is_identity():
+            corners = mapping.corners()
+        else:
+            corners = self._base_mapping_corners()
+        return [(float(x), float(y)) for x, y in corners]
+
+    def _mapping_points(self) -> list[QPointF]:
+        vw = max(1, self.width())
+        vh = max(1, self.height())
+        return [QPointF(x * vw, y * vh) for x, y in self._mapping_corners()]
+
+    def _norm_from_widget(self, pos: QPointF) -> tuple[float, float]:
+        return pos.x() / max(1, self.width()), pos.y() / max(1, self.height())
+
+    def _hit_mapping_corner(self, pos: QPointF) -> int | None:
+        radius = _HANDLE + 4.0
+        for index, pt in enumerate(self._mapping_points()):
+            if abs(pos.x() - pt.x()) <= radius and abs(pos.y() - pt.y()) <= radius:
+                return index
+        return None
+
+    def _inside_mapping_quad(self, pos: QPointF) -> bool:
+        from PyQt6.QtGui import QPolygonF
+
+        return QPolygonF(self._mapping_points()).containsPoint(pos, Qt.FillRule.OddEvenFill)
+
+    def _seed_mapping(self) -> list[tuple[float, float]]:
+        """Materialize the displayed (letterboxed) quad into the mapping before dragging."""
+        screen = self.output_screen()
+        corners = self._mapping_corners()
+        mapping = screen.mapping
+        if not mapping.enabled or mapping.is_identity():
+            mapping.enabled = True
+            mapping.tl, mapping.tr, mapping.br, mapping.bl = corners  # type: ignore[misc]
+            self.model.set_output_screen_mapping(screen.id, mapping, emit_changed=False)
+        return corners
+
+    def _clear_mapping_drag(self) -> None:
+        self._map_drag_mode = None
+        self._map_drag_corner = None
+        self._map_drag_start = None
+        self._map_drag_corners = None
+
+    def _set_mapping_cursor(self, shape: Qt.CursorShape | None) -> None:
+        # Avoid SizeAllCursor: macOS Qt bitmap can SIGTRAP during mouseMove.
+        if shape == self._map_hover_cursor:
+            return
+        self._map_hover_cursor = shape
+        if shape is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(shape)
+
+    def _draw_mapping_overlay(self, painter: QPainter) -> None:
+        screen = self.output_screen()
+        pts = self._mapping_points()
+        color = QColor(screen.color)
+        pen = QPen(color)
         pen.setWidth(2)
         painter.setPen(pen)
         for i in range(4):
             painter.drawLine(pts[i], pts[(i + 1) % 4])
-        painter.setBrush(QColor("#ffcc33"))
+        painter.setBrush(color)
         painter.setPen(QPen(QColor("#000000")))
         for pt in pts:
             painter.drawRect(QRectF(pt.x() - _HANDLE / 2, pt.y() - _HANDLE / 2, _HANDLE, _HANDLE))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if not self.mapping_edit_enabled or event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        pos = event.position()
+        index = self._hit_mapping_corner(pos)
+        if index is not None:
+            self._map_drag_corners = self._seed_mapping()
+            self._map_drag_mode = "corner"
+            self._map_drag_corner = index
+            self._map_drag_start = QPointF(pos)
+            self._set_mapping_cursor(Qt.CursorShape.SizeFDiagCursor)
+            event.accept()
+            return
+        if self._inside_mapping_quad(pos):
+            self._map_drag_corners = self._seed_mapping()
+            self._map_drag_mode = "move"
+            self._map_drag_start = QPointF(pos)
+            self._set_mapping_cursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        pos = event.position()
+        if self._map_drag_mode is None:
+            if not self.mapping_edit_enabled:
+                super().mouseMoveEvent(event)
+                return
+            if self._hit_mapping_corner(pos) is not None:
+                self._set_mapping_cursor(Qt.CursorShape.SizeFDiagCursor)
+            elif self._inside_mapping_quad(pos):
+                self._set_mapping_cursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self._set_mapping_cursor(None)
+            return
+        screen = self.output_screen()
+        if self._map_drag_start is None:
+            return
+        nx, ny = self._norm_from_widget(pos)
+        sx, sy = self._norm_from_widget(self._map_drag_start)
+        if self._map_drag_mode == "corner" and self._map_drag_corner is not None:
+            self.model.update_output_screen_mapping_corner(
+                screen.id, self._map_drag_corner, nx, ny
+            )
+        elif self._map_drag_mode == "move" and self._map_drag_corners is not None:
+            dx, dy = nx - sx, ny - sy
+            xs = [pt[0] for pt in self._map_drag_corners]
+            ys = [pt[1] for pt in self._map_drag_corners]
+            dx = max(-min(xs), min(1.0 - max(xs), dx))
+            dy = max(-min(ys), min(1.0 - max(ys), dy))
+            corners = [(x + dx, y + dy) for x, y in self._map_drag_corners]
+            mapping = OutputMapping(
+                tl=corners[0], tr=corners[1], br=corners[2], bl=corners[3], enabled=True
+            )
+            self.model.set_output_screen_mapping(screen.id, mapping, emit_changed=False)
+        self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._map_drag_mode is not None:
+            self._clear_mapping_drag()
+            self._set_mapping_cursor(None)
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        if not self.mapping_edit_enabled or not self._inside_mapping_quad(event.position()):
+            super().wheelEvent(event)
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.03 if delta > 0 else 1.0 / 1.03
+        screen = self.output_screen()
+        self._seed_mapping()
+        self.model.scale_output_screen_mapping(screen.id, factor)
+        self.update()
+        event.accept()
 
     def capture_current(self) -> QPixmap:
         """Snapshot of what is currently shown (for crossfade)."""
@@ -423,7 +709,9 @@ class OutputGLWidget(MainGLWidget):
         painter.scale(dpr, dpr)
         content = self._render_canvas_content(self._canvas_plate)
         self._canvas_plate = content
-        self._draw_mapped(painter, content)
+        screen_plate = self._screen_content(content)
+        self._screen_plate = screen_plate
+        self._draw_mapped(painter, screen_plate)
         painter.end()
         plate.setDevicePixelRatio(dpr)
         return plate
@@ -441,6 +729,8 @@ class OutputGLWidget(MainGLWidget):
             if not self._hold_outgoing and self._fade_t > 0.0:
                 content = self._render_canvas_content(self._canvas_plate)
                 self._canvas_plate = content
+                screen_plate = self._screen_content(content)
+                self._screen_plate = screen_plate
                 painter.setOpacity(self._fade_t)
                 # Draw incoming into an intermediate mapped plate for correct dissolve.
                 dpr = max(1.0, float(self.devicePixelRatioF()))
@@ -453,7 +743,7 @@ class OutputGLWidget(MainGLWidget):
                 incoming.fill(QColor("#000000"))
                 ip = QPainter(incoming)
                 ip.scale(dpr, dpr)
-                self._draw_mapped(ip, content)
+                self._draw_mapped(ip, screen_plate)
                 ip.end()
                 incoming.setDevicePixelRatio(dpr)
                 self._fade_incoming = incoming
@@ -462,7 +752,9 @@ class OutputGLWidget(MainGLWidget):
         else:
             content = self._render_canvas_content(self._canvas_plate)
             self._canvas_plate = content
-            self._draw_mapped(painter, content)
+            screen_plate = self._screen_content(content)
+            self._screen_plate = screen_plate
+            self._draw_mapped(painter, screen_plate)
 
         if self.show_mapping_handles:
             self._draw_mapping_overlay(painter)

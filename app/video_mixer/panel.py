@@ -6,7 +6,6 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent, QPixmap, QResizeEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
-    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -216,7 +215,7 @@ class VideoMixerPanel(QWidget):
         header_row.addWidget(self.btn_collapse)
         root.addLayout(header_row)
 
-        # Output: screen dropdown + fullscreen
+        # Output: fullscreen on assigned mapping monitors + Map editor
         out_bar = QFrame()
         out_bar.setObjectName("screenResBar")
         out_layout = QHBoxLayout(out_bar)
@@ -225,18 +224,12 @@ class VideoMixerPanel(QWidget):
         out_title = QLabel("OUT")
         out_title.setObjectName("propTitle")
         out_layout.addWidget(out_title)
-        self.output_screen_combo = QComboBox()
-        self.output_screen_combo.setObjectName("mixerScreenCombo")
-        self.output_screen_combo.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self.output_screen_combo.setToolTip("Monitor for fullscreen output")
-        out_layout.addWidget(self.output_screen_combo, 1)
+        out_layout.addStretch(1)
         self.btn_fullscreen = QToolButton()
         self.btn_fullscreen.setObjectName("mixerFullscreenBtn")
         self.btn_fullscreen.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.btn_fullscreen.setText("Fullscreen")
-        self.btn_fullscreen.setToolTip("Open fullscreen output on selected screen")
+        self.btn_fullscreen.setToolTip("Open fullscreen output on all assigned mapping monitors")
         self.btn_fullscreen.setMinimumWidth(88)
         self.btn_fullscreen.clicked.connect(self.fullscreenRequested.emit)
         out_layout.addWidget(self.btn_fullscreen)
@@ -244,7 +237,7 @@ class VideoMixerPanel(QWidget):
         self.btn_mapping.setObjectName("mixerFullscreenBtn")
         self.btn_mapping.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.btn_mapping.setText("Map")
-        self.btn_mapping.setToolTip("Projection mapping — transform main screen on output")
+        self.btn_mapping.setToolTip("Projection mapping — arrange screens, crop, and warp outputs")
         self.btn_mapping.setMinimumWidth(56)
         self.btn_mapping.clicked.connect(self.mappingRequested.emit)
         out_layout.addWidget(self.btn_mapping)
@@ -265,6 +258,7 @@ class VideoMixerPanel(QWidget):
         screen_layout.setSpacing(6)
         screen_title = QLabel("SCREEN")
         screen_title.setObjectName("propTitle")
+        screen_title.setToolTip("Unified composition canvas size")
         screen_layout.addWidget(screen_title)
         self.canvas_w = FloatValueStepper(
             self, 16, 16384, float(self.model.canvas_width), step=1, decimals=0, value_width=56
